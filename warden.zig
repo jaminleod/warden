@@ -11,6 +11,8 @@ const linux = std.os.linux;
 const SECCOMP = linux.SECCOMP;
 const BPF = linux.BPF;
 
+const frontend_html = @embedFile("ui/dist/index.html");
+
 fn failed(rc: usize) bool {
     return @as(isize, @bitCast(rc)) < 0;
 }
