@@ -547,8 +547,9 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, fault: *Fault) !Program {
     }.lt);
 
     // After sorting, duplicates are adjacent. Two entries for one call have no
-    // defined precedence, so refuse instead of picking one.
-    for (watches[1..], 1..) |w, i| {
+    // defined precedence, so refuse instead of picking one. (An empty
+    // watchlist is a legitimate policy: watch nothing, pass everything.)
+    for (watches[@min(1, watches.len)..], @min(1, watches.len)..) |w, i| {
         if (w.nr == watches[i - 1].nr) return fault.set(
             "\"{s}\" is watched twice (also as \"{s}\"); one entry per syscall",
             .{ w.syscall, watches[i - 1].syscall },
