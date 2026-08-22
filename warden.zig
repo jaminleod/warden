@@ -193,6 +193,14 @@ const dir_args = std.StaticStringMap(u3).initComptime(.{
     .{ "name_to_handle_at", 0 },
 });
 
+/// Which argument holds a `struct sockaddr *` — the socket-address analogue of
+/// `path_args`. A bare `connect` watch resolves and shows the destination the
+/// same way a bare `openat` watch shows a path, so "unread" review beats a
+/// silent "path": null.
+const addr_args = std.StaticStringMap(u3).initComptime(.{
+    .{ "connect", 1 }, .{ "bind", 1 },
+});
+
 
 const Flag = struct {
     name: []const u8,
@@ -292,7 +300,7 @@ fn scalarByName(name: []const u8) ?u64 {
 
 const Filter = enum { allow, deny };
 
-const Kind = enum { scalar, flags, path, fd };
+const Kind = enum { scalar, flags, path, fd, addr };
 
 /// Every op across every kind. Which ops are legal for which kind is a
 /// validation question, not a parsing one.
@@ -314,6 +322,9 @@ const Op = enum {
     glob,
     under,
     not_under,
+    // addr
+    in_subnet,
+    not_in_subnet,
 };
 
 /// Read arg N as a KIND, apply OP, compare to VALUE. `value` stays dynamic
@@ -389,6 +400,29 @@ const Operand = union(enum) {
     ints: []const u64,
     flags: []const Flag,
     text: []const u8,
+    subnet: Subnet,
+};
+
+/// A CIDR block, resolved once at compile time. `net` holds the network
+/// address left-justified in the low `prefix_len` bits that matter; family
+/// decides how many bytes of it (and of a resolved Addr) are meaningful, so a
+/// v4 subnet never accidentally matches a v6 address padded into the same
+/// 16-byte layout.
+const Subnet = struct {
+    family: u16,
+    net: [16]u8,
+    prefix_len: u8,
+};
+
+/// A socket address, resolved from the target's memory. `bytes` follows
+/// `family`'s convention: 4 bytes for AF_INET, 16 for AF_INET6, unused
+/// otherwise. AF_UNIX carries its path separately, borrowed from the same
+/// scratch buffer path reads already use.
+const Addr = struct {
+    family: u16,
+    bytes: [16]u8 = @splat(0),
+    port: u16 = 0,
+    unix_path: ?[]const u8 = null,
 };
 
 /// A compiled predicate.
@@ -522,7 +556,72 @@ fn opSuitsKind(kind: Kind, op: Op) bool {
             .eq, .prefix, .glob, .under, .not_under => true,
             else => false,
         },
+        .addr => switch (op) {
+            .in_subnet, .not_in_subnet => true,
+            // A subnet describes an IP; a Unix socket has a path instead, so
+            // the path ops apply here too, against that path — not a second
+            // kind, since arg and slot are still the same sockaddr.
+            .eq, .prefix, .glob, .under, .not_under => true,
+            else => false,
+        },
     };
+}
+
+/// "10.0.0.0/8" or "::1/128" into network bytes and a prefix length. The
+/// bare address alone (no "/") is a /32 or /128: an exact host, expressed as
+/// the same predicate rather than a second op.
+fn parseCidr(text: []const u8, loc: Loc, f: *Faults) ?Subnet {
+    const slash = std.mem.indexOfScalar(u8, text, '/');
+    const addr_text = if (slash) |i| text[0..i] else text;
+
+    if (std.Io.net.Ip6Address.parse(addr_text, 0)) |ip6| {
+        const max: u8 = 128;
+        const prefix_len = if (slash) |i|
+            std.fmt.parseInt(u8, text[i + 1 ..], 10) catch {
+                f.add(loc, "\"{s}\" is not a valid prefix length", .{text[i + 1 ..]});
+                return null;
+            }
+        else
+            max;
+        if (prefix_len > max) {
+            f.add(loc, "/{d} is wider than an IPv6 address", .{prefix_len});
+            return null;
+        }
+        return maskedSubnet(linux.AF.INET6, ip6.bytes, prefix_len);
+    } else |_| {}
+
+    if (std.Io.net.Ip4Address.parse(addr_text, 0)) |ip4| {
+        const max: u8 = 32;
+        const prefix_len = if (slash) |i|
+            std.fmt.parseInt(u8, text[i + 1 ..], 10) catch {
+                f.add(loc, "\"{s}\" is not a valid prefix length", .{text[i + 1 ..]});
+                return null;
+            }
+        else
+            max;
+        if (prefix_len > max) {
+            f.add(loc, "/{d} is wider than an IPv4 address", .{prefix_len});
+            return null;
+        }
+        var padded: [16]u8 = @splat(0);
+        @memcpy(padded[0..4], &ip4.bytes);
+        return maskedSubnet(linux.AF.INET, padded, prefix_len);
+    } else |_| {}
+
+    f.add(loc, "\"{s}\" is not an IPv4 or IPv6 address", .{addr_text});
+    return null;
+}
+
+/// Zero every bit past `prefix_len`, so a containment check is a plain
+/// byte-for-byte compare over exactly the bytes that matter instead of a
+/// bit-shift at every comparison.
+fn maskedSubnet(family: u16, bytes: [16]u8, prefix_len: u8) Subnet {
+    var net = bytes;
+    var bit: u16 = 0;
+    while (bit < 16 * 8) : (bit += 1) {
+        if (bit >= prefix_len) net[bit / 8] &= ~(@as(u8, 0x80) >> @intCast(bit % 8));
+    }
+    return .{ .family = family, .net = net, .prefix_len = prefix_len };
 }
 
 /// An integer literal, or the name of a constant, as a scalar operand.
@@ -722,6 +821,32 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
                         }
                         break :blk .{ .text = try a.dupe(u8, text) };
                     },
+                    .addr => blk: {
+                        const text = switch (pred.value) {
+                            .string => |t| t,
+                            else => {
+                                faults.add(loc, "addr wants a string: \"ip/prefix\" for in_subnet, a path for anything else", .{});
+                                continue;
+                            },
+                        };
+                        break :blk switch (pred.op) {
+                            .in_subnet, .not_in_subnet => .{ .subnet = parseCidr(text, loc, faults) orelse continue },
+                            // A Unix socket's address is a path, matched the
+                            // same way openat's is, down to the same
+                            // absolute-operand rule for under/not_under.
+                            else => operand: {
+                                if (text.len == 0) {
+                                    faults.add(loc, "empty path", .{});
+                                    continue;
+                                }
+                                if ((pred.op == .under or pred.op == .not_under) and text[0] != '/') {
+                                    faults.add(loc, "\"{s}\" must be absolute for \"{s}\"", .{ text, @tagName(pred.op) });
+                                    continue;
+                                }
+                                break :operand .{ .text = try a.dupe(u8, text) };
+                            },
+                        };
+                    },
                 };
 
                 checks[held] = .{
@@ -745,7 +870,7 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
             .filter = entry.filter,
             .reason = if (entry.reason) |r| try a.dupe(u8, r) else null,
             .clauses = clauses,
-            .shows = path_args.get(entry.syscall),
+            .shows = path_args.get(entry.syscall) orelse addr_args.get(entry.syscall),
             .dir = dir_args.get(entry.syscall),
         };
         kept += 1;
@@ -788,9 +913,15 @@ const Verdict = enum { cont, halt };
 const CallView = struct {
     args: [6]u64,
     paths: [6]?[]const u8 = @splat(null),
-    /// Which slots a path predicate asked about. A slot nobody asked about is
-    /// not the same fact as one that could not be read, and connect, socket
-    /// and bind have no path at all; without this the two share an encoding.
+    /// The raw form of an addr-kind read, for matching. `paths[i]` carries the
+    /// same slot's formatted text ("93.184.216.34:80") for display, so a
+    /// resolved addr fills in both — one array is what a rule compares
+    /// against, the other is what a human reads.
+    addrs: [6]?Addr = @splat(null),
+    /// Which slots a path or addr predicate asked about. A slot nobody asked
+    /// about is not the same fact as one that could not be read, and connect,
+    /// socket and bind have no C-string path at all; without this the two
+    /// share an encoding.
     wanted: [6]bool = @splat(false),
 
     /// The slot to show when no rule asked for one. Never decides anything.
@@ -942,10 +1073,46 @@ fn pathHolds(op: Op, raw: []const u8, operand: []const u8) bool {
     };
 }
 
+/// Containment: does `a` fall inside `s`? A family mismatch (a v4 address
+/// against a v6 subnet) is a plain miss, not unknown — the address WAS read,
+/// it just is not the kind of thing this rule is about. Unix sockets, having
+/// no subnet at all, miss every addr predicate the same way.
+fn addrInSubnet(a: Addr, s: Subnet) bool {
+    if (a.family != s.family) return false;
+    const nbytes = s.prefix_len / 8;
+    if (!std.mem.eql(u8, a.bytes[0..nbytes], s.net[0..nbytes])) return false;
+    const rem = s.prefix_len % 8;
+    if (rem == 0) return true;
+    const mask = @as(u8, 0xff) << @intCast(8 - rem);
+    return a.bytes[nbytes] & mask == s.net[nbytes] & mask;
+}
+
+fn addrHolds(op: Op, a: Addr, s: Subnet) bool {
+    const in = addrInSubnet(a, s);
+    return switch (op) {
+        .in_subnet => in,
+        .not_in_subnet => !in,
+        else => unreachable,
+    };
+}
+
 fn checkHolds(c: Check, view: CallView) Match {
     return switch (c.kind) {
         .scalar, .fd => if (scalarHolds(c.op, view.args[c.arg], c.operand)) .yes else .no,
         .flags => if (flagsHold(c.op, view.args[c.arg], c.operand.flags)) .yes else .no,
+        .addr => {
+            const a = view.addrs[c.arg] orelse return .unknown;
+            return switch (c.op) {
+                .in_subnet, .not_in_subnet => if (addrHolds(c.op, a, c.operand.subnet)) .yes else .no,
+                // A path-style op on a non-Unix address is read successfully
+                // and simply is not what the rule is about — a miss, not an
+                // unknown, same as a family mismatch under in_subnet.
+                else => if (a.unix_path) |p|
+                    (if (pathHolds(c.op, p, c.operand.text)) .yes else .no)
+                else
+                    .no,
+            };
+        },
         .path => {
             const p = view.paths[c.arg] orelse return .unknown;
             return if (pathHolds(c.op, p, c.operand.text)) .yes else .no;
@@ -2182,6 +2349,82 @@ fn baseDir(pid: u32, dirfd: ?u64, buf: []u8) ?[]const u8 {
 /// Read a NUL-terminated string at `addr`. Reads stop at a page boundary so a
 /// string near the end of a mapping does not fail because the next page is
 /// unmapped.
+/// Read exactly `buf.len` bytes, chunked at page boundaries the same way
+/// `readCStringAt` is: a fixed-size struct can still straddle an unmapped
+/// page if the target under-allocated it, so this earns out the same
+/// caution rather than trusting one large pread.
+fn readExactAt(fd: i32, addr: u64, buf: []u8) bool {
+    const page = std.heap.pageSize();
+    var w: usize = 0;
+    while (w < buf.len) {
+        const at = addr + w;
+        const to_page_end = page - (at % page);
+        const want = @min(to_page_end, buf.len - w);
+        const rc = linux.pread(fd, buf[w..].ptr, want, @bitCast(at));
+        if (failed(rc)) return false;
+        const got: usize = rc;
+        if (got == 0) return false;
+        w += got;
+    }
+    return true;
+}
+
+/// A `struct sockaddr *` out of the target's memory. Family decides layout —
+/// sockaddr_in, sockaddr_in6 and sockaddr_un are different shapes wearing the
+/// same pointer type — so the family field is read first, alone, before
+/// deciding how many more bytes the rest of the struct needs. An address kind
+/// this does not know how to unpack still names its family, so a policy can
+/// see the call happened even if it cannot judge where to.
+fn readSockaddrAt(fd: i32, addr: u64, scratch: []u8) ?Addr {
+    var head: [2]u8 = undefined;
+    if (!readExactAt(fd, addr, &head)) return null;
+    const family: u16 = @bitCast(head);
+
+    switch (family) {
+        linux.AF.INET => {
+            var buf: [16]u8 = undefined; // sizeof(struct sockaddr_in)
+            if (!readExactAt(fd, addr, &buf)) return null;
+            var bytes: [16]u8 = @splat(0);
+            @memcpy(bytes[0..4], buf[4..8]);
+            return .{ .family = family, .port = std.mem.readInt(u16, buf[2..4], .big), .bytes = bytes };
+        },
+        linux.AF.INET6 => {
+            var buf: [28]u8 = undefined; // sizeof(struct sockaddr_in6)
+            if (!readExactAt(fd, addr, &buf)) return null;
+            return .{ .family = family, .port = std.mem.readInt(u16, buf[2..4], .big), .bytes = buf[8..24].* };
+        },
+        linux.AF.UNIX => {
+            const room = @min(@as(usize, 108), scratch.len);
+            var buf: [110]u8 = undefined; // 2 family + up to 108 sun_path
+            const want = @min(2 + room, buf.len);
+            if (!readExactAt(fd, addr, buf[0..want])) return .{ .family = family };
+            const raw = buf[2..want];
+            // A leading NUL is Linux's abstract-namespace convention: the name
+            // that follows is not a path and has embedded NULs of its own, so
+            // it is named but not rendered as one.
+            if (raw.len == 0 or raw[0] == 0) return .{ .family = family };
+            const z = std.mem.indexOfScalar(u8, raw, 0) orelse raw.len;
+            @memcpy(scratch[0..z], raw[0..z]);
+            return .{ .family = family, .unix_path = scratch[0..z] };
+        },
+        else => return .{ .family = family },
+    }
+}
+
+/// The human-readable form of a resolved address: "1.2.3.4:80", an IPv6
+/// literal, "unix:/run/foo.sock", or "family:N" for anything else. This is
+/// display only; matching runs on the raw form in `Addr`.
+fn formatAddr(a: Addr, buf: []u8) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    switch (a.family) {
+        linux.AF.INET => w.print("{f}", .{std.Io.net.Ip4Address{ .bytes = a.bytes[0..4].*, .port = a.port }}) catch {},
+        linux.AF.INET6 => w.print("{f}", .{std.Io.net.Ip6Address{ .bytes = a.bytes, .port = a.port }}) catch {},
+        linux.AF.UNIX => w.print("unix:{s}", .{a.unix_path orelse "<abstract>"}) catch {},
+        else => w.print("family:{d}", .{a.family}) catch {},
+    }
+    return w.buffered();
+}
+
 fn readCStringAt(fd: i32, addr: u64, buf: []u8) ?[]const u8 {
     const page = std.heap.pageSize();
     var w: usize = 0;
@@ -2237,21 +2480,29 @@ fn resolveView(nfd: i32, req: SECCOMP.notif, w: Watch, scratch: []u8) CallView {
     var view = CallView{ .args = argsOf(req.data) };
 
     var wanted = [_]bool{false} ** 6;
+    // Which of the wanted slots are a sockaddr rather than a C-string path.
+    // Parallel to `wanted` instead of folded into it: a slot is either kind,
+    // never both, but the two need different readers below.
+    var is_addr = [_]bool{false} ** 6;
     var any = false;
     for (w.clauses) |cl| for (cl.checks) |c| {
-        if (c.kind == .path) {
+        if (c.kind == .path or c.kind == .addr) {
             wanted[c.arg] = true;
+            if (c.kind == .addr) is_addr[c.arg] = true;
             any = true;
         }
     };
     view.wanted = wanted;
 
     // Resolve the display slot as well, so a bare entry still says what the
-    // call was about. It is read like any other path and judged like none.
+    // call was about. It is read like any other argument and judged like
+    // none. Which reader that slot needs follows the syscall, the same table
+    // that picked the slot in the first place (see `addr_args`).
     var read = wanted;
     if (w.shows) |i| {
         view.shown = i;
         read[i] = true;
+        if (addr_args.get(w.syscall) != null) is_addr[i] = true;
         any = true;
     }
     if (!any) return view;
@@ -2263,6 +2514,24 @@ fn resolveView(nfd: i32, req: SECCOMP.notif, w: Watch, scratch: []u8) CallView {
     for (read, 0..) |need, i| {
         if (!need) continue;
         if (used >= scratch.len) break;
+
+        if (is_addr[i]) {
+            const room = @min(scratch.len - used, 108);
+            const a = readSockaddrAt(memfd, view.args[i], scratch[used..][0..room]) orelse continue;
+            // AF_UNIX borrows scratch for its raw path; reserve those bytes
+            // before writing the display string below, or the render would
+            // overwrite the very bytes `a.unix_path` still points at.
+            used += if (a.unix_path) |p| p.len else 0;
+            view.addrs[i] = a;
+            var fbuf: [64]u8 = undefined;
+            const rendered = formatAddr(a, &fbuf);
+            const dest_room = @min(scratch.len - used, rendered.len);
+            if (dest_room < rendered.len) continue;
+            const shown = copyInto(scratch[used..][0..dest_room], rendered) orelse continue;
+            view.paths[i] = shown;
+            used += shown.len;
+            continue;
+        }
 
         var raw: [std.fs.max_path_bytes]u8 = undefined;
         const got = readCStringAt(memfd, view.args[i], &raw) orelse continue;
@@ -2282,9 +2551,12 @@ fn resolveView(nfd: i32, req: SECCOMP.notif, w: Watch, scratch: []u8) CallView {
     }
 
     // Everything above is only trustworthy if the notification is still the
-    // one we were answering. If it is not, discard the paths and let the call
+    // one we were answering. If it is not, discard the reads and let the call
     // resolve as undecidable, which halts.
-    if (!notifIdValid(nfd, req.id)) view.paths = @splat(null);
+    if (!notifIdValid(nfd, req.id)) {
+        view.paths = @splat(null);
+        view.addrs = @splat(null);
+    }
     return view;
 }
 
@@ -2514,6 +2786,10 @@ fn supervise(
     // kernel's own ids are random 64-bit values that a browser cannot hold.
     var next_call: u64 = 1;
 
+    // Whether the entrypoint exec — the command the operator named on the
+    // command line — has been seen yet. See its use below.
+    var launched_root = false;
+
     while (true) {
         // Watch the control socket alongside the listener. Not every kernel
         // wakes a seccomp listener when the last task using the filter exits
@@ -2588,7 +2864,21 @@ fn supervise(
             .reason = watch.reason,
         };
 
-        if (decide(watch.*, view) == .cont) {
+        // The first exec made by the child this daemon forked is the command
+        // the operator named on the command line to `warden run`. Halting on
+        // it and then asking the operator to approve it is asking permission
+        // to do the thing they already, explicitly, asked for — it teaches
+        // nothing and blocks every run on a foregone conclusion. It still
+        // appears on the stream as an ordinary continued call; only this one
+        // call, once per session, skips the policy's own verdict. Anything it
+        // execs after this — a child process, or replacing itself again — is
+        // judged normally.
+        const is_entrypoint = !launched_root and child != 0 and
+            req.pid == @as(u32, @intCast(child)) and
+            std.mem.eql(u8, watch.syscall, "execve");
+        if (is_entrypoint) launched_root = true;
+
+        if (is_entrypoint or decide(watch.*, view) == .cont) {
             replyNow(d, nfd, req.id, base, true);
             continue;
         }
@@ -3923,6 +4213,147 @@ test "path predicates hold at the boundary and after traversal" {
     try std.testing.expect(pathHolds(.glob, "/var/log/syslog.1", "/var/log/*"));
     try std.testing.expect(!pathHolds(.glob, "/var/log/nginx/access", "/var/log/*"));
     try std.testing.expect(pathHolds(.glob, "/var/log/a.log", "/var/log/*.log"));
+}
+
+test "CIDR parses v4 and v6, and rejects nonsense" {
+    var faults: Faults = .{};
+    const loc: Loc = .{ .field = "test" };
+
+    const v4 = parseCidr("10.0.0.0/8", loc, &faults).?;
+    try std.testing.expectEqual(@as(u16, linux.AF.INET), v4.family);
+    try std.testing.expectEqual(@as(u8, 8), v4.prefix_len);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 0 }, v4.net[0..4]);
+
+    // A bare address with no "/" is the narrowest possible subnet: itself.
+    const host = parseCidr("192.168.1.1", loc, &faults).?;
+    try std.testing.expectEqual(@as(u8, 32), host.prefix_len);
+
+    const v6 = parseCidr("::1/128", loc, &faults).?;
+    try std.testing.expectEqual(@as(u16, linux.AF.INET6), v6.family);
+    try std.testing.expectEqual(@as(u8, 128), v6.prefix_len);
+
+    try std.testing.expectEqual(@as(?Subnet, null), parseCidr("not-an-address", loc, &faults));
+    try std.testing.expectEqual(@as(?Subnet, null), parseCidr("10.0.0.0/99", loc, &faults));
+    try std.testing.expect(faults.len == 2);
+}
+
+test "addr containment holds at the subnet boundary" {
+    var faults: Faults = .{};
+    const loc: Loc = .{ .field = "test" };
+    const loopback8 = parseCidr("127.0.0.0/8", loc, &faults).?;
+
+    // /8 fixes only the first octet, so the entire 127.x.x.x range is inside —
+    // that generosity is the point of loopback being a /8 and not a /32.
+    const in_range = Addr{ .family = linux.AF.INET, .bytes = .{ 127, 1, 0, 1 } ++ .{0} ** 12 };
+    const out_of_range = Addr{ .family = linux.AF.INET, .bytes = .{ 128, 0, 0, 1 } ++ .{0} ** 12 };
+    try std.testing.expect(addrInSubnet(in_range, loopback8));
+    try std.testing.expect(!addrInSubnet(out_of_range, loopback8));
+
+    // A family mismatch is a miss, not a crash: a v4 address was read fine,
+    // it just is not what a v6 subnet is about.
+    const v6_addr = Addr{ .family = linux.AF.INET6 };
+    try std.testing.expect(!addrInSubnet(v6_addr, loopback8));
+
+    // A prefix that does not land on a byte boundary still has to mask the
+    // partial byte, not just compare whole bytes.
+    const slash12 = parseCidr("172.16.0.0/12", loc, &faults).?;
+    const inside = Addr{ .family = linux.AF.INET, .bytes = .{ 172, 31, 0, 1 } ++ .{0} ** 12 };
+    const outside = Addr{ .family = linux.AF.INET, .bytes = .{ 172, 32, 0, 1 } ++ .{0} ** 12 };
+    try std.testing.expect(addrInSubnet(inside, slash12));
+    try std.testing.expect(!addrInSubnet(outside, slash12));
+
+    try std.testing.expect(addrHolds(.not_in_subnet, out_of_range, loopback8));
+    try std.testing.expect(!addrHolds(.not_in_subnet, in_range, loopback8));
+}
+
+test "formatAddr renders v4, v6, unix, and unknown families" {
+    var buf: [128]u8 = undefined;
+
+    const v4 = Addr{ .family = linux.AF.INET, .bytes = .{ 93, 184, 216, 34 } ++ .{0} ** 12, .port = 80 };
+    try std.testing.expectEqualStrings("93.184.216.34:80", formatAddr(v4, &buf));
+
+    const v6 = Addr{ .family = linux.AF.INET6, .bytes = .{0} ** 15 ++ .{1}, .port = 53 };
+    try std.testing.expect(std.mem.indexOf(u8, formatAddr(v6, &buf), "53") != null);
+
+    const unix_named = Addr{ .family = linux.AF.UNIX, .unix_path = "/run/foo.sock" };
+    try std.testing.expectEqualStrings("unix:/run/foo.sock", formatAddr(unix_named, &buf));
+
+    const unix_abstract = Addr{ .family = linux.AF.UNIX, .unix_path = null };
+    try std.testing.expectEqualStrings("unix:<abstract>", formatAddr(unix_abstract, &buf));
+
+    const other = Addr{ .family = 99 };
+    try std.testing.expectEqualStrings("family:99", formatAddr(other, &buf));
+}
+
+test "a bare connect watch resolves the destination for display, and an addr rule judges it" {
+    const gpa = std.testing.allocator;
+    const src = oneEntry(
+        \\{"syscall":"connect","filter":"allow","reason":"only the local resolver",
+        \\ "rules":[{"args":[{"arg":1,"kind":"addr","op":"in_subnet","value":"127.0.0.0/8"}]}]}
+    );
+    var parsed = try parsePolicy(gpa, src, null);
+    defer parsed.deinit();
+    var faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &faults);
+    defer prog.deinit();
+
+    const connect = prog.find(@intFromEnum(linux.SYS.connect)).?;
+    // A bare-display slot came from addr_args, same as a bare openat gets one
+    // from path_args, so a halt on this call still says where it was going.
+    try std.testing.expectEqual(@as(?u3, 1), connect.shows);
+
+    var to_local = CallView{ .args = @splat(0) };
+    to_local.addrs[1] = .{ .family = linux.AF.INET, .bytes = .{ 127, 0, 0, 53 } ++ .{0} ** 12 };
+    to_local.wanted[1] = true;
+    to_local.paths[1] = "127.0.0.53:53";
+    try std.testing.expectEqual(Verdict.cont, decide(connect.*, to_local));
+
+    var to_remote = CallView{ .args = @splat(0) };
+    to_remote.addrs[1] = .{ .family = linux.AF.INET, .bytes = .{ 93, 184, 216, 34 } ++ .{0} ** 12, .port = 80 };
+    to_remote.wanted[1] = true;
+    to_remote.paths[1] = "93.184.216.34:80";
+    try std.testing.expectEqual(Verdict.halt, decide(connect.*, to_remote));
+
+    // Unreadable is neither match nor miss, same tri-state as a path.
+    var unreadable = CallView{ .args = @splat(0) };
+    unreadable.wanted[1] = true;
+    try std.testing.expectEqual(Verdict.halt, decide(connect.*, unreadable));
+}
+
+test "an addr rule matches a Unix socket by path, not by subnet" {
+    const gpa = std.testing.allocator;
+    const src = oneEntry(
+        \\{"syscall":"connect","filter":"allow","reason":"nscd only",
+        \\ "rules":[{"args":[{"arg":1,"kind":"addr","op":"under","value":"/run/nscd"}]}]}
+    );
+    var parsed = try parsePolicy(gpa, src, null);
+    defer parsed.deinit();
+    var faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &faults);
+    defer prog.deinit();
+    const connect = prog.find(@intFromEnum(linux.SYS.connect)).?;
+
+    var to_nscd = CallView{ .args = @splat(0) };
+    to_nscd.addrs[1] = .{ .family = linux.AF.UNIX, .unix_path = "/run/nscd/socket" };
+    to_nscd.wanted[1] = true;
+    try std.testing.expectEqual(Verdict.cont, decide(connect.*, to_nscd));
+
+    // Read fine, just not a Unix socket: a miss, not a crash and not unknown.
+    var to_inet = CallView{ .args = @splat(0) };
+    to_inet.addrs[1] = .{ .family = linux.AF.INET, .bytes = .{ 1, 1, 1, 1 } ++ .{0} ** 12 };
+    to_inet.wanted[1] = true;
+    try std.testing.expectEqual(Verdict.halt, decide(connect.*, to_inet));
+}
+
+test "addr rejects a flags op, and a bad subnet string is a fault at the predicate" {
+    try expectFault(
+        oneEntry("{\"syscall\":\"connect\",\"rules\":[{\"args\":[{\"arg\":1,\"kind\":\"addr\",\"op\":\"has_all\",\"value\":[\"x\"]}]}]}"),
+        "does not apply",
+    );
+    try expectFault(
+        oneEntry("{\"syscall\":\"connect\",\"rules\":[{\"args\":[{\"arg\":1,\"kind\":\"addr\",\"op\":\"in_subnet\",\"value\":\"not-an-ip\"}]}]}"),
+        "not an IPv4 or IPv6",
+    );
 }
 
 test "normalizePath" {
