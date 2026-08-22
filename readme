@@ -212,6 +212,8 @@ not quietly the default.
                 occurrence halts. "rules": [] is refused, and so is a rule with
                 no predicates: the first matches nothing, the second everything.
     args      — required within a rule.
+    filter    — deny with no rules never halts, since nothing matches, and is
+                refused for the same reason.
     entries   — one per syscall. Two entries for the same call have no defined
                 precedence, so the pair is refused rather than one picked.
     path      — under and not_under take an absolute value. A relative one
@@ -224,6 +226,31 @@ not quietly the default.
                 positions (O_DIRECTORY is 0x4000 on arm64, 0x10000 on x86_64).
                 O_ACCMODE is a field rather than a bit, so O_RDONLY is
                 testable.
+
+--
+Evaluation
+
+Scalar, flag and fd predicates read the register slot directly. Path predicates
+dereference the target's memory, so they are answered in the daemon.
+
+    eq        — the whole path, normalised.
+    prefix    — a plain string prefix, with no regard for segment boundaries.
+    under     — at or below the directory. /var/logger is not under /var/log.
+    not_under — the negation of under.
+    glob      — * and ? do not cross a separator, so /var/log/* does not reach
+                into a subdirectory. under is how you ask for a subtree.
+
+Paths are normalised before comparison: repeated slashes collapse, "." drops,
+".." pops. Without it /var/log/../../etc/shadow is textually under /var/log and
+every path rule is one traversal away from meaningless.
+
+Normalisation is lexical. Symlinks are not resolved, and cannot safely be: the
+target can swap one between the check and the kernel's use of the path. A path
+rule constrains the name a call passes, not the file it ultimately reaches.
+
+An argument the daemon cannot read is neither a match nor a miss, and halts
+under either filter. Treating it as "did not match" would let a deny entry
+continue a call nobody judged.
 
 --
 Attachment model
