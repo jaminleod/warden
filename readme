@@ -162,8 +162,7 @@ cannot do, so they are tested in the daemon (cBPF cannot follow pointers).
 Example:
 
     {
-      "describe": "Rotates logs. Only touches files under /var/log, execs only
-                   the toolchain, opens no sockets.",
+      "describe": "Rotates logs. Only touches files under /var/log, execs only the toolchain, opens no sockets.",
       "watchlist": [
         {
           "syscall": "openat",

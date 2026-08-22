@@ -153,6 +153,90 @@ fn scalarByName(name: []const u8) ?u64 {
     return s.value;
 }
 
+// ---------------------------------------------------------------------------
+// Policy
+//
+// The JSON shape from the readme, parsed into types. Nothing here interprets a
+// policy; it only reads one. Names are still text at this point (a syscall the
+// target ABI lacks parses fine and fails later, in validation, by name).
+
+const Filter = enum { allow, deny };
+
+const Kind = enum { scalar, flags, path, fd };
+
+/// Every op across every kind. Which ops are legal for which kind is a
+/// validation question, not a parsing one.
+const Op = enum {
+    // scalar / fd
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    in,
+    // flags
+    has_all,
+    has_any,
+    has_none,
+    // path
+    prefix,
+    glob,
+    under,
+    not_under,
+};
+
+/// Read arg N as a KIND, apply OP, compare to VALUE. `value` stays dynamic
+/// because its type follows `kind`: an int or name for scalar, a list of flag
+/// names for flags, a string for path.
+const Predicate = struct {
+    arg: u8,
+    kind: Kind,
+    op: Op,
+    value: std.json.Value,
+};
+
+/// A rule holds when every predicate in it holds.
+const Rule = struct {
+    args: []const Predicate,
+};
+
+/// An entry matches when any of its rules holds. No rules means every
+/// occurrence halts.
+const Entry = struct {
+    syscall: []const u8,
+    filter: Filter = .allow,
+    reason: ?[]const u8 = null,
+    rules: ?[]const Rule = null,
+};
+
+const Policy = struct {
+    describe: []const u8,
+    watchlist: []const Entry,
+};
+
+/// Where a policy failed to parse, for a message the author can act on.
+const ParseSite = struct { line: u64 = 0, column: u64 = 0 };
+
+/// Parse a policy. The returned arena owns every string, so `src` may be freed
+/// immediately; without alloc_always the parser would alias it and the policy
+/// would dangle the moment the file buffer went away.
+fn parsePolicy(gpa: std.mem.Allocator, src: []const u8, site: ?*ParseSite) !std.json.Parsed(Policy) {
+    var scanner = std.json.Scanner.initCompleteInput(gpa, src);
+    defer scanner.deinit();
+    var diag: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&diag);
+
+    // Unknown and duplicate fields are errors by std's defaults, which is what
+    // a policy file wants: a misspelled "filtr" must not silently mean "allow".
+    return std.json.parseFromTokenSource(Policy, gpa, &scanner, .{
+        .allocate = .alloc_always,
+    }) catch |e| {
+        if (site) |sp| sp.* = .{ .line = diag.getLine(), .column = diag.getColumn() };
+        return e;
+    };
+}
+
 fn sendFd(sock: i32, fd: i32) void {
     var byte = [_]u8{'x'};
     var iov = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
@@ -366,4 +450,102 @@ test "named scalars resolve" {
     try std.testing.expectEqual(@as(?u64, linux.AF.UNIX), scalarByName("AF_UNIX"));
     try std.testing.expectEqual(@as(?u64, linux.SOCK.STREAM), scalarByName("SOCK_STREAM"));
     try std.testing.expectEqual(@as(?u64, null), scalarByName("AF_NOPE"));
+}
+
+// The readme's worked example, as a policy author would copy it. Kept literal
+// so the spec and the parser cannot drift apart without a test failing.
+const example_policy =
+    \\{
+    \\  "describe": "Rotates logs. Only touches files under /var/log, execs only the toolchain, opens no sockets.",
+    \\  "watchlist": [
+    \\    {
+    \\      "syscall": "openat",
+    \\      "filter": "allow",
+    \\      "reason": "log files only",
+    \\      "rules": [
+    \\        { "args": [
+    \\            { "arg": 1, "kind": "path",  "op": "under",   "value": "/var/log" },
+    \\            { "arg": 2, "kind": "flags", "op": "has_any", "value": ["O_WRONLY", "O_APPEND"] }
+    \\        ] }
+    \\      ]
+    \\    },
+    \\    {
+    \\      "syscall": "execve",
+    \\      "filter": "allow",
+    \\      "reason": "only the rotation toolchain should exec",
+    \\      "rules": [
+    \\        { "args": [ { "arg": 0, "kind": "path", "op": "eq", "value": "/usr/bin/gzip" } ] }
+    \\      ]
+    \\    },
+    \\    { "syscall": "connect", "reason": "no network expected" }
+    \\  ]
+    \\}
+;
+
+test "parses the readme example" {
+    var parsed = try parsePolicy(std.testing.allocator, example_policy, null);
+    defer parsed.deinit();
+    const pol = parsed.value;
+
+    try std.testing.expectEqual(@as(usize, 3), pol.watchlist.len);
+    try std.testing.expect(std.mem.startsWith(u8, pol.describe, "Rotates logs."));
+
+    const openat = pol.watchlist[0];
+    try std.testing.expectEqualStrings("openat", openat.syscall);
+    try std.testing.expectEqual(Filter.allow, openat.filter);
+    try std.testing.expectEqualStrings("log files only", openat.reason.?);
+    try std.testing.expectEqual(@as(usize, 1), openat.rules.?.len);
+
+    // Predicates within one rule are ANDed: path under /var/log AND write flags.
+    const preds = openat.rules.?[0].args;
+    try std.testing.expectEqual(@as(usize, 2), preds.len);
+    try std.testing.expectEqual(@as(u8, 1), preds[0].arg);
+    try std.testing.expectEqual(Kind.path, preds[0].kind);
+    try std.testing.expectEqual(Op.under, preds[0].op);
+    try std.testing.expectEqualStrings("/var/log", preds[0].value.string);
+
+    try std.testing.expectEqual(Kind.flags, preds[1].kind);
+    try std.testing.expectEqual(Op.has_any, preds[1].op);
+    try std.testing.expectEqual(@as(usize, 2), preds[1].value.array.items.len);
+    try std.testing.expectEqualStrings("O_WRONLY", preds[1].value.array.items[0].string);
+
+    // A bare entry: no rules means every occurrence halts, filter defaults.
+    const connect = pol.watchlist[2];
+    try std.testing.expectEqualStrings("connect", connect.syscall);
+    try std.testing.expectEqual(Filter.allow, connect.filter);
+    try std.testing.expectEqual(@as(?[]const Rule, null), connect.rules);
+}
+
+test "policy strings outlive the source buffer" {
+    const gpa = std.testing.allocator;
+    const src = try gpa.dupe(u8, example_policy);
+    var parsed = try parsePolicy(gpa, src, null);
+    defer parsed.deinit();
+    @memset(src, 'x'); // scribble on it before freeing, to catch aliasing
+    gpa.free(src);
+
+    // If the parser had aliased src, these would now be garbage.
+    try std.testing.expect(std.mem.startsWith(u8, parsed.value.describe, "Rotates logs."));
+    try std.testing.expectEqualStrings("openat", parsed.value.watchlist[0].syscall);
+    try std.testing.expectEqualStrings("/var/log", parsed.value.watchlist[0].rules.?[0].args[0].value.string);
+}
+
+test "malformed policies are rejected, with a location" {
+    const gpa = std.testing.allocator;
+    const cases = .{
+        // A misspelled key must not silently take the default.
+        .{ "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\",\"filtr\":\"deny\"}]}", error.UnknownField },
+        .{ "{\"describe\":\"d\",\"watchlist\":[],\"describe\":\"e\"}", error.DuplicateField },
+        .{ "{\"watchlist\":[]}", error.MissingField },
+        .{ "{\"describe\":\"d\"}", error.MissingField },
+        // An op or kind that is not in the spec at all.
+        .{ "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\",\"filter\":\"maybe\"}]}", error.InvalidEnumTag },
+        .{ "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":0,\"kind\":\"sclar\",\"op\":\"eq\",\"value\":1}]}]}]}", error.InvalidEnumTag },
+        .{ "{\"describe\": ", error.UnexpectedEndOfInput },
+    };
+    inline for (cases) |c| {
+        var site: ParseSite = .{};
+        try std.testing.expectError(c[1], parsePolicy(gpa, c[0], &site));
+        try std.testing.expect(site.line >= 1);
+    }
 }
