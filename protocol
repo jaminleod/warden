@@ -20,55 +20,79 @@ unix socket in the user's runtime dir, and a listener bound to loopback. The
 notify fd is the capability; anything holding it governs the session.
 
 --
+Identity
+
+A frozen call is named by (session, notif_id). notif_id is the kernel
+notification id: stable for the life of the halt, unique within a session, and
+the value every request and event uses to point at that call. It is not a stream
+position. There is no daemon-wide sequence and no gap counter; reconnect replays
+pending (see /events).
+
+--
 HTTP
 
-    GET /events[?after=N]
+    GET /events
 
 Server-sent events. One stream carries every session; each frame names its
 session, and the UI demuxes into tabs.
 
 Frames are:
 
-    id: <seq>
     data: <event json>
 
 with a blank line between. A ": ping" comment goes out every five seconds so a
 client that has gone away is noticed rather than held open.
 
-after=N resumes at sequence N, for a client that reconnects. The daemon keeps
-the last 512 events in memory; anything older is gone from this endpoint and
-comes from the session log instead. Without after, the client gets whatever the
-ring still holds, oldest first.
+On connect the daemon first replays every currently-pending halt as fresh halt
+events, then streams live. This is idempotent: notif_id dedups, so the UI
+reconciles its pending set against the replay. A missed halt cannot hide, because
+a pending halt is still pending until resolved and so is in the replay. Resolved
+history is not replayed; it lives in the session log on disk (see readme, Storage).
 
     GET /health
 
-    {"ok":true,"sessions":3,"events":128}
+    {"ok":true,"sessions":3,"pending":1}
 
-sessions counts those started since the daemon came up, events the total ever
-published, which is also the next sequence number.
+sessions counts those started since the daemon came up; pending is the number of
+calls frozen right now.
 
     GET /pending
 
-    {"pending":[{"session":1,"seq":1}]}
+    {"pending":[{"session":1,"notif_id":90422}]}
 
-Calls frozen right now, waiting on a human. A UI that connects late, or
-reconnects, reads this to know what still needs deciding rather than inferring
-it from the stream.
+Calls frozen right now, waiting on a human. A UI that connects late reads this to
+know what still needs deciding. Redundant with the connect-time replay, kept as a
+plain poll for a client that wants to ask rather than stream.
 
     POST /decision
 
-    {"session":1,"seq":1,"action":"allow"}     action is allow or deny
+    {"session":1,"notif_id":90422,"action":"allow","reason":"deploy key, expected"}
 
-seq is the sequence of the halt event, which is what names the frozen call.
-Replies {"applied":true} on 200, or {"applied":false} on 404 when no such call
-is waiting: someone else resolved it, or it was never halted. That is not an
-error, it is a stale click, and the UI should re-read /pending.
+Resolves a frozen call. action is allow or deny; reason is optional operator
+text. notif_id names the call.
 
-A malformed or oversized body is 400. Bodies are capped at 1KB.
+Replies {"applied":true} on 200, or {"applied":false} on 404 when no such call is
+waiting: someone else resolved it, or it was never halted. That is not an error,
+it is a stale click, and the UI should re-read /pending. On success the daemon
+emits the matching resolution event (verdict allow or deny) on the stream, so
+every tab converges.
+
+    POST /analyze
+
+    {"session":1,"notif_id":90422}
+
+Requests AI advice on a frozen call. Explicit operator action, never automatic.
+Does NOT resolve the halt: the call stays frozen and still needs a /decision.
+
+Replies {"requested":true} on 200, or {"applied":false} on 404 if that call is no
+longer pending. Advice arrives asynchronously as an event (verdict advice). The
+call's contents do not leave for the AI endpoint until this is called.
+
+    (malformed or oversized body is 400; bodies are capped at 1KB.)
 
 All endpoints answer CORS preflight and send Access-Control-Allow-Origin: *,
-since the UI is served from elsewhere in development and the daemon is bound
-to loopback regardless.
+since the UI is served from elsewhere in development and the daemon is bound to
+loopback regardless.
 
 --
 Policy API
@@ -197,34 +221,44 @@ Event
 
     {
       "session": 1,
-      "seq": 0,
+      "notif_id": 90422,
       "time_ms": 1787413055501,
       "pid": 93863,
       "nr": 34,
       "syscall": "mkdirat",
-      "verdict": "cont",
+      "verdict": "halt",
       "path": "/tmp/warden_probe",
-      "reason": "scratch dirs only"
+      "reason": "scratch dirs only",
+      "ai_reason": null,
+      "human_reason": null
     }
 
-    session  — which session this call belongs to. The demux key.
-    seq      — daemon-wide, monotonic, and the value to pass back as after.
-               Not per session.
-    time_ms  — unix milliseconds, wall clock.
-    pid      — the thread that made the call, not the session root. A target
-               may fork a tree; every call still arrives on one session.
-    nr       — the syscall number for this target's ABI. 34 is mkdirat on
-               arm64 and something else entirely on x86_64, so display the
-               name, not this.
-    syscall  — the name as the policy wrote it.
-    verdict  — cont, halt, allow, or deny. See below.
-    path     — the resolved path argument, or null when it could not be read.
-    reason   — the watchlist entry's reason, or null.
+    session      — which session this call belongs to. The demux key.
+    notif_id     — names the frozen call. Stable for its life, unique in the
+                   session. The value passed back to /decision and /analyze.
+    time_ms      — unix milliseconds, wall clock.
+    pid          — the thread that made the call, not the session root. A target
+                   may fork a tree; every call still arrives on one session.
+    nr           — the syscall number for this target's ABI. 34 is mkdirat on
+                   arm64 and something else on x86_64, so display the name.
+    syscall      — the name as the policy wrote it.
+    verdict      — cont, halt, advice, allow, or deny. See below.
+    path         — the resolved path argument, or null when it could not be read.
+    reason       — the watchlist entry's reason (why the call was watched), or null.
+    ai_reason    — the AI's advice. Only on an advice event, else null.
+    human_reason — the operator's note from /decision. Only on allow/deny, else null.
 
-A call the policy continues emits one event, verdict cont. A call that halts
-emits two: verdict halt when it freezes, then verdict allow or deny when the
-operator resolves it, sharing the same pid and syscall. The UI can render the
-first as pending and replace it on the second.
+A continued call emits one event, verdict cont. A halted call emits a sequence,
+all sharing session, notif_id, pid, and syscall:
+
+    halt     when it freezes. The UI renders this as pending.
+    advice   optionally, if the operator runs /analyze. Carries ai_reason, does
+             not resolve; the halt stays pending with advice attached.
+    allow    on resolution. Carries human_reason.
+    or deny
+
+The terminal event (allow or deny) replaces the pending row. Only halt and cont
+originate at the kernel; advice and the resolution follow operator actions.
 
 null path is not an error, and it is not "no path". It means the daemon could
 not read the argument out of the target, which is why the call halted.
