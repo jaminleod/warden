@@ -62,6 +62,67 @@ fn syscallNumber(name: []const u8) ?u32 {
     return @intCast(@intFromEnum(sys));
 }
 
+const syscall_names: []const []const u8 = blk: {
+    const fields = @typeInfo(linux.SYS).@"enum".fields;
+    var names: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |f, i| names[i] = f.name;
+    const frozen = names;
+    break :blk &frozen;
+};
+
+/// Damerau-Levenshtein, capped: past `limit` the true distance does not matter.
+/// Transpositions count as one, because "ptraec" is one slip, not two.
+fn editDistance(a: []const u8, b: []const u8, limit: usize) usize {
+    if (a.len > 64 or b.len > 64) return limit + 1;
+    if (a.len -| b.len > limit or b.len -| a.len > limit) return limit + 1;
+
+    var prev2: [65]usize = undefined;
+    var prev: [65]usize = undefined;
+    var curr: [65]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+
+    for (a, 0..) |ca, i| {
+        curr[0] = i + 1;
+        var row_best = curr[0];
+        for (b, 0..) |cb, j| {
+            const sub = prev[j] + @intFromBool(ca != cb);
+            var best = @min(@min(curr[j] + 1, prev[j + 1] + 1), sub);
+            if (i > 0 and j > 0 and ca == b[j - 1] and a[i - 1] == cb)
+                best = @min(best, prev2[j - 1] + 1);
+            curr[j + 1] = best;
+            row_best = @min(row_best, best);
+        }
+        if (row_best > limit) return limit + 1;
+        prev2 = prev;
+        prev = curr;
+    }
+    return prev[b.len];
+}
+
+/// The nearest name this target actually has, for a syscall that did not
+/// resolve. A suggestion is only worth making when it is plausibly the same
+/// call: a family member (open -> openat, recv -> recvfrom) or a single slip
+/// (conect -> connect). Anything looser suggests an unrelated syscall, and
+/// pointing someone at the wrong call to watch is worse than saying nothing.
+fn nearestSyscall(name: []const u8) ?[]const u8 {
+    if (name.len < 3) return null;
+
+    // Same family: the typed name is a prefix of a real one.
+    var best: ?[]const u8 = null;
+    for (syscall_names) |cand| {
+        if (cand.len <= name.len or !std.mem.startsWith(u8, cand, name)) continue;
+        if (best == null or cand.len < best.?.len) best = cand;
+    }
+    if (best != null) return best;
+
+    // Otherwise only a single slip counts.
+    for (syscall_names) |cand| {
+        if (editDistance(name, cand, 1) > 1) continue;
+        if (best == null or cand.len < best.?.len) best = cand;
+    }
+    return best;
+}
+
 /// A named flag. `mask` is the field it occupies, `value` what that field must
 /// equal. Single-bit flags have mask == value; a multi-bit field like O_ACCMODE
 /// carries the whole field, which is what makes O_RDONLY (zero) testable at all
