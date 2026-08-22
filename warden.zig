@@ -765,6 +765,93 @@ fn decide(w: Watch, view: CallView) Verdict {
 }
 
 // ---------------------------------------------------------------------------
+// Argument resolution
+//
+// A path argument is a pointer into the target's address space. cBPF cannot
+// follow it, so the daemon reads it out of /proc/<pid>/mem while the thread
+// sits frozen in the call.
+
+/// Is this notification still live? The target may have died while we were
+/// reading, and its pid may already have been reused by an unrelated process,
+/// in which case what we just read came out of someone else's memory. Checking
+/// after the read is what makes the read meaningful.
+///
+/// This does not close the other race: the readme's own model has sibling
+/// threads still running during a halt, and one of them may rewrite the buffer
+/// between our read and the kernel's use of it. A path rule constrains the
+/// name a call passed, not the name the kernel ultimately sees.
+fn notifIdValid(nfd: i32, id: u64) bool {
+    var cookie = id;
+    return !failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.ID_VALID, @intFromPtr(&cookie)));
+}
+
+fn openTargetMem(pid: u32) ?i32 {
+    var path: [32]u8 = undefined;
+    const name = std.fmt.bufPrintZ(&path, "/proc/{d}/mem", .{pid}) catch return null;
+    const rc = linux.openat(linux.AT.FDCWD, name.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (failed(rc)) return null;
+    return @intCast(@as(isize, @bitCast(rc)));
+}
+
+/// Read a NUL-terminated string at `addr`. Reads stop at a page boundary so a
+/// string near the end of a mapping does not fail because the next page is
+/// unmapped.
+fn readCStringAt(fd: i32, addr: u64, buf: []u8) ?[]const u8 {
+    const page = std.heap.pageSize();
+    var w: usize = 0;
+    while (w < buf.len) {
+        const at = addr + w;
+        const to_page_end = page - (at % page);
+        const want = @min(@min(to_page_end, buf.len - w), 4096);
+
+        const rc = linux.pread(fd, buf[w..].ptr, want, @bitCast(at));
+        if (failed(rc)) return null;
+        const got: usize = rc;
+        if (got == 0) return null; // no terminator before the mapping ended
+
+        if (std.mem.indexOfScalar(u8, buf[w..][0..got], 0)) |z| return buf[0 .. w + z];
+        w += got;
+    }
+    return null; // longer than we are willing to hold
+}
+
+/// Fill in the path arguments this entry's rules actually reference. Arguments
+/// nothing asks about are not read: every read is a syscall against a frozen
+/// process, and reading memory nobody will look at is pure cost.
+fn resolveView(nfd: i32, req: SECCOMP.notif, w: Watch, scratch: []u8) CallView {
+    var view = CallView{ .args = argsOf(req.data) };
+
+    var wanted = [_]bool{false} ** 6;
+    var any = false;
+    for (w.clauses) |cl| for (cl.checks) |c| {
+        if (c.kind == .path) {
+            wanted[c.arg] = true;
+            any = true;
+        }
+    };
+    if (!any) return view;
+
+    const memfd = openTargetMem(req.pid) orelse return view;
+    defer _ = linux.close(memfd);
+
+    var used: usize = 0;
+    for (wanted, 0..) |need, i| {
+        if (!need) continue;
+        if (used >= scratch.len) break;
+        const room = @min(scratch.len - used, std.fs.max_path_bytes);
+        const got = readCStringAt(memfd, view.args[i], scratch[used..][0..room]) orelse continue;
+        view.paths[i] = got;
+        used += got.len;
+    }
+
+    // Everything above is only trustworthy if the notification is still the
+    // one we were answering. If it is not, discard the paths and let the call
+    // resolve as undecidable, which halts.
+    if (!notifIdValid(nfd, req.id)) view.paths = @splat(null);
+    return view;
+}
+
+// ---------------------------------------------------------------------------
 // Filter
 //
 // The watchlist as a cBPF program. seccomp only accepts cBPF, and the filter
@@ -908,27 +995,61 @@ fn recvFd(sock: i32) i32 {
     return fd;
 }
 
-// Demo supervisor, just reads a frozen syscall and allow/deny
-fn supervise(io: std.Io, nfd: i32, deny: bool) !void {
-    var req = std.mem.zeroes(SECCOMP.notif);
-    if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.RECV, @intFromPtr(&req)))) {
-        std.debug.print("[supervisor] NOTIF_RECV failed\n", .{});
-        return;
-    }
-    std.debug.print("[supervisor] INTERCEPT [nr={d}, pid={d}] (freeze 2s) \n", .{ req.data.nr, req.pid });
-    try std.Io.sleep(io, std.Io.Duration.fromSeconds(2), std.Io.Clock.awake);
+// Demo supervisor: policy decides continue or halt, a human decides a halt.
+fn supervise(io: std.Io, nfd: i32, ctl: i32, prog: Program, deny: bool) !void {
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    while (true) {
+        // Watch the control socket alongside the listener. Not every kernel
+        // wakes a seccomp listener when the last task using the filter exits
+        // (this WSL2 6.6 does not), so the session's lifetime comes from the
+        // socket the launcher holds: when the target tree is gone it closes,
+        // and that is the session ending.
+        var pfd = [_]linux.pollfd{
+            .{ .fd = nfd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = ctl, .events = linux.POLL.IN, .revents = 0 },
+        };
+        if (failed(linux.ppoll(&pfd, 2, null, null))) return;
 
-    var resp = std.mem.zeroes(SECCOMP.notif_resp);
-    resp.id = req.id;
-    if (deny) {
-        resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
-        std.debug.print("[supervisor] DENY\n", .{});
-    } else {
-        resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
-        std.debug.print("[supervisor] ALLOW\n", .{});
+        // A closed peer shows up as HUP, or as readable with nothing to read.
+        const dead = linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL;
+        if (pfd[1].revents & (dead | linux.POLL.IN) != 0) return;
+        if (pfd[0].revents & dead != 0) return;
+        if (pfd[0].revents & linux.POLL.IN == 0) continue;
+
+        var req = std.mem.zeroes(SECCOMP.notif);
+        if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.RECV, @intFromPtr(&req)))) return;
+
+        const watch = prog.find(@intCast(req.data.nr)) orelse continue;
+        const view = resolveView(nfd, req, watch.*, &scratch);
+        const verdict = decide(watch.*, view);
+
+        std.debug.print("[supervisor] {s}({s}) pid={d} -> {s}\n", .{
+            watch.syscall,
+            view.paths[1] orelse "<unreadable>",
+            req.pid,
+            @tagName(verdict),
+        });
+
+        var resp = std.mem.zeroes(SECCOMP.notif_resp);
+        resp.id = req.id;
+        if (verdict == .halt) {
+            // Where the UI would ask. The freeze costs the target nothing: the
+            // thread is in interruptible sleep until the verdict arrives.
+            std.debug.print("[supervisor]   halted ({s}); asking\n", .{watch.reason orelse "no reason given"});
+            try std.Io.sleep(io, std.Io.Duration.fromSeconds(1), std.Io.Clock.awake);
+            if (deny) {
+                resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
+                std.debug.print("[supervisor]   DENY\n", .{});
+            } else {
+                resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
+                std.debug.print("[supervisor]   ALLOW\n", .{});
+            }
+        } else {
+            resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
+        }
+        if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
+            std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
     }
-    if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
-        std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
 }
 
 // Install a filter & return listener file descriptor
@@ -943,45 +1064,49 @@ fn installFilter(filter: []const sock_filter) i32 {
     return @intCast(@as(isize, @bitCast(rc)));
 }
 
-// The probe's policy, run through the same path a real one takes.
+// The probe's policy, run through the same path a real one takes: directory
+// creation under /tmp continues, anything else halts for a human.
 const probe_policy =
-    \\{"describe":"probe: watches directory creation","watchlist":[{"syscall":"mkdirat"}]}
+    \\{"describe":"probe: only makes directories under /tmp",
+    \\ "watchlist":[{"syscall":"mkdirat","filter":"allow","reason":"scratch dirs only",
+    \\   "rules":[{"args":[{"arg":1,"kind":"path","op":"under","value":"/tmp"}]}]}]}
 ;
 
-fn probeFilter(gpa: std.mem.Allocator) ![]sock_filter {
+fn probeProgram(gpa: std.mem.Allocator, who: []const u8) !Program {
     var parsed = try parsePolicy(gpa, probe_policy, null);
     defer parsed.deinit();
     var fault: Fault = .{};
-    const prog = compile(gpa, parsed.value, &fault) catch |e| {
-        std.debug.print("[workload] policy: {s}\n", .{fault.msg()});
+    return compile(gpa, parsed.value, &fault) catch |e| {
+        std.debug.print("[{s}] policy: {s}\n", .{ who, fault.msg() });
         return e;
     };
-    defer prog.deinit();
-    return assemble(gpa, prog);
 }
 
 fn workloadRoot(gpa: std.mem.Allocator, sock: i32) noreturn {
-    const filter = probeFilter(gpa) catch {
-        std.debug.print("[workload] could not build filter\n", .{});
-        std.process.exit(1);
-    };
+    const prog = probeProgram(gpa, "workload") catch std.process.exit(1);
+    const filter = assemble(gpa, prog) catch std.process.exit(1);
+    prog.deinit();
     std.debug.print("[workload] filter is {d} instructions\n", .{filter.len});
     const nfd = installFilter(filter);
     if (nfd < 0) std.process.exit(1);
     sendFd(sock, nfd);
     _ = linux.close(@intCast(nfd)); // supervisor holds live copy now
-    _ = linux.close(@intCast(sock));
+    // `sock` stays open deliberately. It closes when this process and every
+    // descendant that inherited it is gone, which is what tells the supervisor
+    // the session is over.
 
-    // Fork grandchild that makes governed call (which inherited the filter)
+    // Fork grandchild that makes governed calls (it inherited the filter)
     const gpid: isize = @bitCast(linux.fork());
     if (gpid == 0) {
-        std.debug.print("[grandchild] MKDIRAT(/tmp/warden_probe)\n", .{});
-        const path = "/tmp/warden_probe";
-        const r: isize = @bitCast(linux.syscall3(.mkdirat, AT_FDCWD, @intFromPtr(path.ptr), 0o755));
-        if (r < 0) {
-            std.debug.print("[grandchild] ERRNO {d}\n", .{-r});
-        } else {
-            std.debug.print("[grandchild] OK\n", .{});
+        // The second path is textually under /tmp and is not under /tmp.
+        for ([_][:0]const u8{ "/tmp/warden_probe", "/tmp/../etc/warden_probe" }) |path| {
+            std.debug.print("[grandchild] MKDIRAT({s})\n", .{path});
+            const r: isize = @bitCast(linux.syscall3(.mkdirat, AT_FDCWD, @intFromPtr(path.ptr), 0o755));
+            if (r < 0) {
+                std.debug.print("[grandchild] ERRNO {d}\n", .{-r});
+            } else {
+                std.debug.print("[grandchild] OK\n", .{});
+            }
         }
         std.process.exit(0);
     }
@@ -1012,7 +1137,9 @@ pub fn main(init: std.process.Init) !void {
     const nfd = recvFd(sv[0]);
     if (nfd < 0) return error.RecvFd;
 
-    try supervise(init.io, nfd, deny);
+    const prog = try probeProgram(init.gpa, "supervisor");
+    defer prog.deinit();
+    try supervise(init.io, nfd, sv[0], prog, deny);
 
     _ = linux.syscall4(.wait4, @bitCast(pid), 0, 0, 0);
     std.debug.print("[supervisor] DONE\n", .{});
