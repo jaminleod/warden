@@ -562,6 +562,103 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, fault: *Fault) !Program {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Filter
+//
+// The watchlist as a cBPF program. seccomp only accepts cBPF, and the filter
+// runs on every syscall the target makes, including the hot ones nobody
+// watches, so what matters is not how many instructions the program holds but
+// how many it executes to reject an unwatched call. A linear chain of compares
+// is O(n) on that path; a balanced search over the sorted numbers is O(log n),
+// which is what "everything else passes near-native" has to mean.
+
+fn ldAbs(off: u32) sock_filter {
+    return .{ .code = BPF.LD | BPF.W | BPF.ABS, .jt = 0, .jf = 0, .k = off };
+}
+
+fn jeqK(k: u32, jt: u8, jf: u8) sock_filter {
+    return .{ .code = BPF.JMP | BPF.JEQ | BPF.K, .jt = jt, .jf = jf, .k = k };
+}
+
+fn jgeK(k: u32, jt: u8, jf: u8) sock_filter {
+    return .{ .code = BPF.JMP | BPF.JGE | BPF.K, .jt = jt, .jf = jf, .k = k };
+}
+
+fn jgtK(k: u32, jt: u8, jf: u8) sock_filter {
+    return .{ .code = BPF.JMP | BPF.JGT | BPF.K, .jt = jt, .jf = jf, .k = k };
+}
+
+fn retK(k: u32) sock_filter {
+    return .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = k };
+}
+
+/// Unconditional jump. jt/jf are 8-bit, but JA takes its offset in k, which is
+/// 32 bits, so this is how a subtree wider than 255 instructions is skipped.
+fn ja(offset: u32) sock_filter {
+    return .{ .code = BPF.JMP | BPF.JA, .jt = 0, .jf = 0, .k = offset };
+}
+
+/// x86_64 reports AUDIT_ARCH_X86_64 for the x32 ABI too; the two are told
+/// apart by this bit in the syscall number. Without rejecting it, an x32 call
+/// carries a number from a different table past a filter that just checked
+/// arch. Not reachable on arm64, so not emitted there.
+const x32_syscall_bit: u32 = 0x4000_0000;
+const has_x32 = builtin.cpu.arch == .x86_64;
+
+const preamble_len: usize = if (has_x32) 6 else 4;
+
+/// Instructions a subtree over `n` watches occupies: four per node, plus a
+/// terminating allow for each of the n+1 gaps between and around them.
+fn treeSize(n: usize) usize {
+    return 5 * n + 1;
+}
+
+const AssembleError = error{ WatchlistTooLarge, OutOfMemory };
+
+/// Emit a balanced search over `ws`, which must be sorted by nr, into `buf`
+/// starting at `at`. Returns the index just past what was written.
+fn emitSearch(buf: []sock_filter, at: usize, ws: []const Watch) AssembleError!usize {
+    if (ws.len == 0) {
+        buf[at] = retK(SECCOMP.RET.ALLOW);
+        return at + 1;
+    }
+
+    const mid = ws.len / 2;
+    const left = ws[0..mid];
+    const right = ws[mid + 1 ..];
+
+    buf[at] = jeqK(ws[mid].nr, 0, 1); // equal: fall into the notify below
+    buf[at + 1] = retK(SECCOMP.RET.USER_NOTIF);
+    buf[at + 2] = jgtK(ws[mid].nr, 0, 1); // greater: fall into the jump below
+    buf[at + 3] = ja(@intCast(treeSize(left.len))); // over the left subtree
+
+    const after_left = try emitSearch(buf, at + 4, left);
+    return try emitSearch(buf, after_left, right);
+}
+
+/// The watchlist as a filter. Caller owns the returned slice.
+fn assemble(gpa: std.mem.Allocator, prog: Program) AssembleError![]sock_filter {
+    const len = preamble_len + treeSize(prog.watches.len);
+    if (len > BPF.MAXINSNS) return error.WatchlistTooLarge;
+
+    const buf = try gpa.alloc(sock_filter, len);
+    errdefer gpa.free(buf);
+
+    // Syscall numbers are per-ABI, so nr means nothing until arch is known.
+    buf[0] = ldAbs(@offsetOf(SECCOMP.data, "arch"));
+    buf[1] = jeqK(AUDIT_ARCH, 1, 0);
+    buf[2] = retK(SECCOMP.RET.KILL_PROCESS);
+    buf[3] = ldAbs(@offsetOf(SECCOMP.data, "nr"));
+    if (has_x32) {
+        buf[4] = jgeK(x32_syscall_bit, 0, 1);
+        buf[5] = retK(SECCOMP.RET.KILL_PROCESS);
+    }
+
+    const end = try emitSearch(buf, preamble_len, prog.watches);
+    std.debug.assert(end == len); // sizing and emission must agree exactly
+    return buf;
+}
+
 fn sendFd(sock: i32, fd: i32) void {
     var byte = [_]u8{'x'};
     var iov = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
@@ -632,24 +729,9 @@ fn supervise(io: std.Io, nfd: i32, deny: bool) !void {
         std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
 }
 
-// Make mkdirat filter & return listener file descriptor
-fn installFilter() i32 {
-    const mkdirat_nr: u32 = @intFromEnum(linux.SYS.mkdirat);
-    // Syscall numbers are per-ABI, so a filter compiled for one arch reads a
-    // different call under another. Reject anything that is not ours before
-    // trusting nr, otherwise a 32-bit call slips past under a number we match.
-    const arch_off = @offsetOf(SECCOMP.data, "arch");
-    const nr_off = @offsetOf(SECCOMP.data, "nr");
-    const filter = [_]sock_filter{
-        .{ .code = BPF.LD | BPF.W | BPF.ABS, .jt = 0, .jf = 0, .k = arch_off },
-        .{ .code = BPF.JMP | BPF.JEQ | BPF.K, .jt = 1, .jf = 0, .k = AUDIT_ARCH },
-        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.KILL_PROCESS },
-        .{ .code = BPF.LD | BPF.W | BPF.ABS, .jt = 0, .jf = 0, .k = nr_off },
-        .{ .code = BPF.JMP | BPF.JEQ | BPF.K, .jt = 0, .jf = 1, .k = mkdirat_nr },
-        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.USER_NOTIF },
-        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.ALLOW },
-    };
-    const prog = sock_fprog{ .len = filter.len, .filter = &filter };
+// Install a filter & return listener file descriptor
+fn installFilter(filter: []const sock_filter) i32 {
+    const prog = sock_fprog{ .len = @intCast(filter.len), .filter = filter.ptr };
 
     if (failed(linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0))) return -1;
 
@@ -659,8 +741,30 @@ fn installFilter() i32 {
     return @intCast(@as(isize, @bitCast(rc)));
 }
 
-fn workloadRoot(sock: i32) noreturn {
-    const nfd = installFilter();
+// The probe's policy, run through the same path a real one takes.
+const probe_policy =
+    \\{"describe":"probe: watches directory creation","watchlist":[{"syscall":"mkdirat"}]}
+;
+
+fn probeFilter(gpa: std.mem.Allocator) ![]sock_filter {
+    var parsed = try parsePolicy(gpa, probe_policy, null);
+    defer parsed.deinit();
+    var fault: Fault = .{};
+    const prog = compile(gpa, parsed.value, &fault) catch |e| {
+        std.debug.print("[workload] policy: {s}\n", .{fault.msg()});
+        return e;
+    };
+    defer prog.deinit();
+    return assemble(gpa, prog);
+}
+
+fn workloadRoot(gpa: std.mem.Allocator, sock: i32) noreturn {
+    const filter = probeFilter(gpa) catch {
+        std.debug.print("[workload] could not build filter\n", .{});
+        std.process.exit(1);
+    };
+    std.debug.print("[workload] filter is {d} instructions\n", .{filter.len});
+    const nfd = installFilter(filter);
     if (nfd < 0) std.process.exit(1);
     sendFd(sock, nfd);
     _ = linux.close(@intCast(nfd)); // supervisor holds live copy now
@@ -697,7 +801,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (pid == 0) {
         _ = linux.close(@intCast(sv[0]));
-        workloadRoot(sv[1]); // noreturn
+        workloadRoot(init.gpa, sv[1]); // noreturn
     }
 
     // Supervisor state (not in the workload tree)
@@ -1051,4 +1155,170 @@ test "edit distance" {
     try std.testing.expectEqual(@as(usize, 1), editDistance("ptraec", "ptrace", 2));
     // Past the cap it only has to report "too far", not the true distance.
     try std.testing.expect(editDistance("open", "socketpair", 2) > 2);
+}
+
+// ---------------------------------------------------------------------------
+// Filter tests
+//
+// Enough of the cBPF machine to run a seccomp filter: word loads from
+// seccomp_data, immediate compares, returns. Running the real filter against
+// synthetic calls is the only way to check it without root, a fork, and a
+// kernel, so the assembler is tested against its own semantics rather than
+// against a picture of the instructions it emitted.
+
+const Run = struct { ret: u32, steps: usize };
+
+fn runFilter(filter: []const sock_filter, data: SECCOMP.data) Run {
+    const bytes = std.mem.asBytes(&data);
+    var acc: u32 = 0;
+    var pc: usize = 0;
+    var steps: usize = 0;
+    while (true) {
+        if (pc >= filter.len) @panic("ran off the end of the filter");
+        steps += 1;
+        if (steps > BPF.MAXINSNS) @panic("filter did not terminate");
+        const in = filter[pc];
+        switch (in.code) {
+            BPF.LD | BPF.W | BPF.ABS => {
+                acc = std.mem.readInt(u32, bytes[in.k..][0..4], builtin.cpu.arch.endian());
+                pc += 1;
+            },
+            BPF.JMP | BPF.JEQ | BPF.K => pc += 1 + if (acc == in.k) in.jt else in.jf,
+            BPF.JMP | BPF.JGT | BPF.K => pc += 1 + if (acc > in.k) in.jt else in.jf,
+            BPF.JMP | BPF.JGE | BPF.K => pc += 1 + if (acc >= in.k) in.jt else in.jf,
+            BPF.JMP | BPF.JA => pc += 1 + in.k,
+            BPF.RET | BPF.K => return .{ .ret = in.k, .steps = steps },
+            else => @panic("interpreter does not implement this opcode"),
+        }
+    }
+}
+
+fn callOf(nr: u32) SECCOMP.data {
+    var d = std.mem.zeroes(SECCOMP.data);
+    d.nr = @intCast(nr);
+    d.arch = AUDIT_ARCH;
+    return d;
+}
+
+/// A policy watching exactly `names`, for building filters in tests.
+fn policyWatching(buf: []u8, names: []const []const u8) []const u8 {
+    const head = "{\"describe\":\"t\",\"watchlist\":[";
+    @memcpy(buf[0..head.len], head);
+    var w: usize = head.len;
+    for (names, 0..) |n, i| {
+        const part = std.fmt.bufPrint(buf[w..], "{s}{{\"syscall\":\"{s}\"}}", .{
+            if (i == 0) "" else ",",
+            n,
+        }) catch unreachable;
+        w += part.len;
+    }
+    buf[w] = ']';
+    buf[w + 1] = '}';
+    return buf[0 .. w + 2];
+}
+
+fn buildFilter(gpa: std.mem.Allocator, names: []const []const u8) !struct { Program, []sock_filter } {
+    var buf: [16384]u8 = undefined;
+    var parsed = try parsePolicy(gpa, policyWatching(&buf, names), null);
+    defer parsed.deinit();
+    var fault: Fault = .{};
+    const prog = try compile(gpa, parsed.value, &fault);
+    errdefer prog.deinit();
+    return .{ prog, try assemble(gpa, prog) };
+}
+
+test "the filter notifies on exactly the watchlist" {
+    const gpa = std.testing.allocator;
+    const names = [_][]const u8{
+        "openat", "execve", "execveat", "connect", "socket",
+        "bind",   "ptrace", "mkdirat",  "sendto",  "clone",
+    };
+    const prog, const filter = try buildFilter(gpa, &names);
+    defer prog.deinit();
+    defer gpa.free(filter);
+
+    // Every syscall number the target has, checked against the watchlist. This
+    // is the property that matters: the tree and the list agree everywhere.
+    for (0..600) |n| {
+        const nr: u32 = @intCast(n);
+        const want: u32 = if (prog.find(nr) != null) SECCOMP.RET.USER_NOTIF else SECCOMP.RET.ALLOW;
+        const got = runFilter(filter, callOf(nr));
+        if (got.ret != want) {
+            std.debug.print("\n  nr={d}: filter said 0x{x}, watchlist says 0x{x}\n", .{ nr, got.ret, want });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "an empty watchlist passes everything" {
+    const gpa = std.testing.allocator;
+    const prog, const filter = try buildFilter(gpa, &[_][]const u8{});
+    defer prog.deinit();
+    defer gpa.free(filter);
+    for ([_]u32{ 0, 34, 56, 221, 599 }) |nr|
+        try std.testing.expectEqual(SECCOMP.RET.ALLOW, runFilter(filter, callOf(nr)).ret);
+}
+
+test "a foreign ABI is killed, not trusted" {
+    const gpa = std.testing.allocator;
+    const prog, const filter = try buildFilter(gpa, &[_][]const u8{"openat"});
+    defer prog.deinit();
+    defer gpa.free(filter);
+
+    // The watched call under another ABI, where that number means something
+    // else entirely.
+    var foreign = callOf(@intFromEnum(linux.SYS.openat));
+    foreign.arch = if (AUDIT_ARCH == 0xC000_003E) 0xC000_00B7 else 0xC000_003E;
+    try std.testing.expectEqual(SECCOMP.RET.KILL_PROCESS, runFilter(filter, foreign).ret);
+
+    // And the x32 ABI, which reports the same arch as x86_64.
+    if (has_x32) {
+        var x32 = callOf(@intFromEnum(linux.SYS.openat) | x32_syscall_bit);
+        x32.arch = AUDIT_ARCH;
+        try std.testing.expectEqual(SECCOMP.RET.KILL_PROCESS, runFilter(filter, x32).ret);
+    }
+}
+
+test "rejecting an unwatched call stays cheap as the watchlist grows" {
+    const gpa = std.testing.allocator;
+    // Take a wide spread of real names off this target.
+    var names: [128][]const u8 = undefined;
+    for (0..names.len) |i| names[i] = syscall_names[i * (syscall_names.len / names.len)];
+
+    const prog, const filter = try buildFilter(gpa, &names);
+    defer prog.deinit();
+    defer gpa.free(filter);
+
+    // log2(128) is 7, so a handful of compares per level and nothing like the
+    // 128 a linear chain would walk.
+    var worst: usize = 0;
+    for (0..600) |n| worst = @max(worst, runFilter(filter, callOf(@intCast(n))).steps);
+    try std.testing.expect(worst <= 5 * std.math.log2_int_ceil(usize, names.len + 1) + preamble_len);
+}
+
+test "the whole syscall table compiles and stays correct" {
+    const gpa = std.testing.allocator;
+    var names: [512][]const u8 = undefined;
+    var n: usize = 0;
+    for (syscall_names) |cand| {
+        if (n == names.len) break;
+        if (syscallNumber(cand) == null) continue;
+        names[n] = cand;
+        n += 1;
+    }
+    const built = buildFilter(gpa, names[0..n]);
+    if (built) |ok| {
+        const prog, const filter = ok;
+        defer prog.deinit();
+        defer gpa.free(filter);
+        // If it did fit, it still has to be correct.
+        for (0..600) |i| {
+            const nr: u32 = @intCast(i);
+            const want: u32 = if (prog.find(nr) != null) SECCOMP.RET.USER_NOTIF else SECCOMP.RET.ALLOW;
+            try std.testing.expectEqual(want, runFilter(filter, callOf(nr)).ret);
+        }
+    } else |e| {
+        // Only MAXINSNS can turn it down now; the 8-bit jump ceiling is gone.
+        try std.testing.expectEqual(error.WatchlistTooLarge, e);
+    }
 }
