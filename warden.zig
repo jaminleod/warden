@@ -1058,6 +1058,17 @@ fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
         return res.body(body);
     }
 
+    // The UI is one file: vite inlines every asset, the build embeds the
+    // result, so a warden binary is the whole product. Serving it here also
+    // puts it on the daemon's own origin, which is what the CORS headers above
+    // exist to work around while it is served from vite in development.
+    if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) {
+        if (req.method != .GET) return res.fail(.method_not_allowed);
+        try res.status(.ok);
+        try res.contentType(.HTML);
+        return res.body(frontend_html);
+    }
+
     return res.fail(.not_found);
 }
 
