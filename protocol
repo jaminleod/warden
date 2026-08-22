@@ -1,0 +1,238 @@
+--
+NOTE !!!
+
+This file is the wire contract between warden's parts. For the model behind it
+(what a watchlist is, why a halt freezes, how a policy is written) see readme.
+
+--
+Channels
+
+Two, both local, both between processes warden owns:
+
+    launcher -> daemon    unix socket at $XDG_RUNTIME_DIR/warden.sock. Hands
+                          over the seccomp notify fd and identifies the
+                          session. See Attachment.
+    daemon -> UI          HTTP on 127.0.0.1:7878. One SSE stream out, POST
+                          back for verdicts.
+
+Nothing here is authenticated. Both channels are local-only by construction: a
+unix socket in the user's runtime dir, and a listener bound to loopback. The
+notify fd is the capability; anything holding it governs the session.
+
+--
+HTTP
+
+    GET /events[?after=N]
+
+Server-sent events. One stream carries every session; each frame names its
+session, and the UI demuxes into tabs.
+
+Frames are:
+
+    id: <seq>
+    data: <event json>
+
+with a blank line between. A ": ping" comment goes out every five seconds so a
+client that has gone away is noticed rather than held open.
+
+after=N resumes at sequence N, for a client that reconnects. The daemon keeps
+the last 512 events in memory; anything older is gone from this endpoint and
+comes from the session log instead. Without after, the client gets whatever the
+ring still holds, oldest first.
+
+    GET /health
+
+    {"ok":true,"sessions":3,"events":128}
+
+sessions counts those started since the daemon came up, events the total ever
+published, which is also the next sequence number.
+
+    GET /pending
+
+    {"pending":[{"session":1,"seq":1}]}
+
+Calls frozen right now, waiting on a human. A UI that connects late, or
+reconnects, reads this to know what still needs deciding rather than inferring
+it from the stream.
+
+    POST /decision
+
+    {"session":1,"seq":1,"action":"allow"}     action is allow or deny
+
+seq is the sequence of the halt event, which is what names the frozen call.
+Replies {"applied":true} on 200, or {"applied":false} on 404 when no such call
+is waiting: someone else resolved it, or it was never halted. That is not an
+error, it is a stale click, and the UI should re-read /pending.
+
+A malformed or oversized body is 400. Bodies are capped at 1KB.
+
+All endpoints answer CORS preflight and send Access-Control-Allow-Origin: *,
+since the UI is served from elsewhere in development and the daemon is bound
+to loopback regardless.
+
+--
+Policy API
+
+The UI authors a policy (the describe + watchlist object) and POSTs it as JSON.
+The backend is the source of truth: it validates, compiles the watchlist to cBPF,
+and persists. The UI does NOT validate policy shape, only checks the payload is
+valid JSON and sends it for compiling. Renders whatever errors come back. One
+implementation of the rules, no drift.
+
+Client responsibility:
+1. Payload is valid JSON. That's the only client-side check.
+2. POST it.
+3. On error, paint errors[] onto the right rows by their path.
+
+    POST /api/policies
+
+Compiles, stores in memory, and persists to disk in one operation. On success the
+file is written before the response returns, so a crash can't lose it.
+
+Existing name is a CONFLICT (409), not an overwrite. Editing is DELETE then POST,
+or PUT (below).
+
+    {
+      "name": "frontend",
+      "describe": "HTTP frontend. Reads its own tree, listens, no outbound network.",
+      "watchlist": [
+        { "syscall": "execve", "reason": "a frontend should not spawn programs" },
+        {
+          "syscall": "openat",
+          "filter": "allow",
+          "reason": "reads only its own tree",
+          "rules": [
+            { "args": [ { "arg": 1, "kind": "path", "op": "under", "value": "/srv/app" } ] }
+          ]
+        },
+        { "syscall": "connect", "reason": "no outbound network expected" }
+      ]
+    }
+
+Fields (backend-enforced, nothing to do with frontend logic):
+    name      — required, unique, [a-z0-9-]. The handle warden run <name> uses.
+    describe  — required, non-empty. Prose, fed to the AI, not parsed.
+    watchlist — required, non-empty. Empty is rejected.
+
+                For each entry in the watchlist:
+                syscall — required, must resolve in the kernel table.
+                filter  — optional, "allow" (default) or "deny".
+                reason  — optional string, fed to the AI.
+                rules   — optional. Omit/empty means the bare syscall halts.
+
+                          For each predicate in a rule:
+                          arg   — 0-5.
+                          kind  — scalar | flags | path | fd.
+                          op    — valid for the kind.
+                          value — int, string, or flag-name array, per kind.
+
+Optional "dry_run": true means to validate and compile, store nothing. For live
+"does this compile" feedback while editing without saving half-written policies.
+
+Success:
+    { "name": "frontend", "status": "ok",
+      "watched_syscalls": ["execve","openat","connect"],
+      "filter_instructions": 11 }
+
+Failure (all errors in one pass, per-field, with a JSON path):
+    { "name": "frontend", "status": "error",
+      "errors": [
+        { "path": "watchlist[1].rules[0].args[0]", "message": "op 'under' not valid for kind 'flags'" },
+        { "path": "watchlist[2].syscall", "message": "unknown syscall 'conect'" }
+      ] }
+
+Conflict:
+    { "status": "error", "errors": [ { "path": "name", "message": "policy 'frontend' already exists" } ] }
+    (HTTP 409.)
+
+    PUT /api/policies/<name>
+
+Overwrite an existing policy. Same body (minus name, it's in the path), same
+validate/compile/persist, same response. 404 if it doesn't exist.
+
+If a running session uses this policy, the overwrite succeeds but the live run is
+unaffected — its filter is baked in at exec and immutable. Only future runs pick up
+the new version. Surface that in the UI as "applies to new runs."
+
+    GET /api/policies
+
+List stored policies with compile status.
+    [ { "name": "frontend", "status": "ok", "watched_syscalls": ["execve","openat","connect"] },
+      { "name": "old-thing", "status": "error", "errors": [ { "message": "unknown syscall 'foo'" } ] } ]
+
+    GET /api/policies/<name>
+
+Returns the authored JSON, for repopulating the editor. 404 if absent.
+
+    DELETE /api/policies/<name>
+
+Removes file + memory. 409 if a running session is using it (body names the
+session). 404 if absent.
+
+Persistence & daemon lifecycle:
+- Stored as authored JSON at ~/.warden/policies/<name>.json. The compiled cBPF is
+  NOT persisted — it's recompiled on load, so it's always correct against the
+  current kernel (syscall numbers are arch-specific).
+- On warden start: scan the dir, load and recompile each. A policy that no longer
+  compiles loads in status: error and is unusable until re-saved. Log it, don't
+  crash startup.
+- On save: compile, write file, then commit in memory, then respond. On-disk is
+  never behind what the API reports.
+- warden run <name> resolves against the in-memory set (authoritative, already
+  recompiled).
+
+--
+Deciding
+
+A halt has no deadline. The call is frozen in the kernel, the thread is in
+interruptible sleep costing nothing, and the daemon waits for /decision
+indefinitely. Nothing times out and nothing defaults to allow.
+
+If the daemon has no free slot to track a halt (more than 16 concurrent), the
+call is denied rather than queued. Continuing a call nobody judged is the one
+outcome that is never acceptable.
+
+--
+Event
+
+    {
+      "session": 1,
+      "seq": 0,
+      "time_ms": 1787413055501,
+      "pid": 93863,
+      "nr": 34,
+      "syscall": "mkdirat",
+      "verdict": "cont",
+      "path": "/tmp/warden_probe",
+      "reason": "scratch dirs only"
+    }
+
+    session  — which session this call belongs to. The demux key.
+    seq      — daemon-wide, monotonic, and the value to pass back as after.
+               Not per session.
+    time_ms  — unix milliseconds, wall clock.
+    pid      — the thread that made the call, not the session root. A target
+               may fork a tree; every call still arrives on one session.
+    nr       — the syscall number for this target's ABI. 34 is mkdirat on
+               arm64 and something else entirely on x86_64, so display the
+               name, not this.
+    syscall  — the name as the policy wrote it.
+    verdict  — cont, halt, allow, or deny. See below.
+    path     — the resolved path argument, or null when it could not be read.
+    reason   — the watchlist entry's reason, or null.
+
+A call the policy continues emits one event, verdict cont. A call that halts
+emits two: verdict halt when it freezes, then verdict allow or deny when the
+operator resolves it, sharing the same pid and syscall. The UI can render the
+first as pending and replace it on the second.
+
+null path is not an error, and it is not "no path". It means the daemon could
+not read the argument out of the target, which is why the call halted.
+
+--
+Attachment
+
+Not yet implemented. The launcher sends the notify fd over SCM_RIGHTS with a
+HELLO frame naming argv, cwd, root pid and policy; the daemon replies with a
+session id. The frame layout will be written here when it exists. The model is
+in readme under Attachment model.

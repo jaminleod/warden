@@ -108,7 +108,8 @@ Architecture
 
 - Transport: Events stream to the UI over SSE (chunked, buffered) via htz.zig.
   Every frame carries session_id; one stream, demuxed into per-session tabs.
-  Decisions and AI requests come back as POST.
+  Decisions and AI requests come back as POST. Endpoints, frame shapes and the
+  event schema are in 'protocol'.
 
 - UI: Single-page frontend in svelte embedded directly into the binary. Live
   filterable feed of watched calls, per-session tabs, a halt modal with
@@ -208,9 +209,9 @@ not quietly the default.
                 no fork, so a policy written against x86_64 names is refused,
                 by name.
     describe  — required.
-    rules     — optional, and the only nullable field. Omit it and every
-                occurrence halts. "rules": [] is refused, and so is a rule with
-                no predicates: the first matches nothing, the second everything.
+    rules     — optional, and the only nullable field. Omit it, or send [],
+                and every occurrence halts. A rule with no predicates is
+                refused, since it would match every call.
     args      — required within a rule.
     filter    — deny with no rules never halts, since nothing matches, and is
                 refused for the same reason.
