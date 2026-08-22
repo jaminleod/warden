@@ -45,6 +45,114 @@ const AUDIT_ARCH: u32 = blk: {
     break :blk @as(u32, @intFromEnum(em)) | bit64 | le;
 };
 
+// ---------------------------------------------------------------------------
+// Name tables
+//
+// A policy names syscalls and flags as text. Resolving those names out of the
+// stdlib rather than a table typed by hand keeps them correct per target:
+// mkdirat is 34 on arm64 and 258 on x86_64, and the O_* bits sit in different
+// positions on each. A hand-written table is a table that is wrong on the
+// other machine.
+
+/// Syscall name to number for this ABI. Null if the target has no such call:
+/// arm64 has openat but no open, clone but no fork, so a policy written against
+/// x86_64 names will not resolve here. Callers report that, they do not guess.
+fn syscallNumber(name: []const u8) ?u32 {
+    const sys = std.meta.stringToEnum(linux.SYS, name) orelse return null;
+    return @intCast(@intFromEnum(sys));
+}
+
+/// A named flag. `mask` is the field it occupies, `value` what that field must
+/// equal. Single-bit flags have mask == value; a multi-bit field like O_ACCMODE
+/// carries the whole field, which is what makes O_RDONLY (zero) testable at all
+/// rather than silently unsatisfiable under a plain bit test.
+const Flag = struct {
+    name: []const u8,
+    mask: u64,
+    value: u64,
+
+    fn holds(f: Flag, arg: u64) bool {
+        return arg & f.mask == f.value;
+    }
+};
+
+/// Flag table from a packed struct of bools and enums, e.g. linux.O.
+fn packedFlags(comptime T: type, comptime prefix: []const u8) []const Flag {
+    comptime {
+        var out: []const Flag = &.{};
+        for (@typeInfo(T).@"struct".fields) |f| {
+            if (f.name[0] == '_') continue; // reserved padding
+            const off = @bitOffsetOf(T, f.name);
+            switch (@typeInfo(f.type)) {
+                .bool => out = out ++ &[_]Flag{.{
+                    .name = prefix ++ f.name,
+                    .mask = @as(u64, 1) << off,
+                    .value = @as(u64, 1) << off,
+                }},
+                .@"enum" => |e| {
+                    const field_mask = ((@as(u64, 1) << @bitSizeOf(f.type)) - 1) << off;
+                    for (e.fields) |ef| out = out ++ &[_]Flag{.{
+                        .name = prefix ++ ef.name,
+                        .mask = field_mask,
+                        .value = @as(u64, ef.value) << off,
+                    }};
+                },
+                else => {},
+            }
+        }
+        return out;
+    }
+}
+
+/// Named integer constants from a namespace of decls, e.g. linux.AF. These are
+/// enumerated values rather than bits, so they are compared with eq as scalars,
+/// not tested with the flag ops.
+const Scalar = struct { name: []const u8, value: u64 };
+
+fn constScalars(comptime T: type, comptime prefix: []const u8) []const Scalar {
+    comptime {
+        var out: []const Scalar = &.{};
+        for (@typeInfo(T).@"struct".decls) |d| {
+            const v = @field(T, d.name);
+            switch (@typeInfo(@TypeOf(v))) {
+                .int, .comptime_int => {
+                    if (v < 0) continue;
+                    out = out ++ &[_]Scalar{.{ .name = prefix ++ d.name, .value = @as(u64, v) }};
+                },
+                else => {},
+            }
+        }
+        return out;
+    }
+}
+
+fn mapOf(comptime V: type, comptime entries: anytype) std.StaticStringMap(V) {
+    comptime {
+        var kvs: [entries.len]struct { []const u8, V } = undefined;
+        for (entries, 0..) |e, i| kvs[i] = .{ e.name, e };
+        return std.StaticStringMap(V).initComptime(kvs);
+    }
+}
+
+// Built once at comptime; the generators above are comptime-only, so bind them
+// here rather than calling them from anywhere else.
+const open_flags: []const Flag = packedFlags(linux.O, "O_");
+const named_scalars: []const Scalar = constScalars(linux.AF, "AF_") ++
+    constScalars(linux.SOCK, "SOCK_");
+
+const flags_by_name = mapOf(Flag, open_flags);
+const scalars_by_name = mapOf(Scalar, named_scalars);
+
+fn flagByName(name: []const u8) ?Flag {
+    return flags_by_name.get(name);
+}
+
+/// Named constant, or a plain integer literal, as a scalar operand.
+fn scalarByName(name: []const u8) ?u64 {
+    const s = scalars_by_name.get(name) orelse return null;
+    return s.value;
+}
+
 fn sendFd(sock: i32, fd: i32) void {
     var byte = [_]u8{'x'};
     var iov = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
@@ -208,4 +316,54 @@ test "cmsg sizing matches CMSG_LEN/CMSG_SPACE for one fd" {
     try std.testing.expectEqual(@as(usize, 16), cmsg.data_off);
     try std.testing.expectEqual(@as(usize, 20), cmsg.len_fd);
     try std.testing.expectEqual(@as(usize, 24), cmsg.space_fd);
+}
+
+test "syscall names resolve against the target ABI" {
+    try std.testing.expectEqual(@as(?u32, @intFromEnum(linux.SYS.mkdirat)), syscallNumber("mkdirat"));
+    try std.testing.expectEqual(@as(?u32, @intFromEnum(linux.SYS.openat)), syscallNumber("openat"));
+    try std.testing.expectEqual(@as(?u32, null), syscallNumber("not_a_syscall"));
+    // The number is the target's, not x86_64's: arm64 mkdirat is 34, not 258.
+    if (builtin.cpu.arch == .aarch64) try std.testing.expectEqual(@as(?u32, 34), syscallNumber("mkdirat"));
+    if (builtin.cpu.arch == .x86_64) try std.testing.expectEqual(@as(?u32, 258), syscallNumber("mkdirat"));
+}
+
+test "flag table agrees with the stdlib bit layout" {
+    // Cross-check every generated bit against what linux.O actually produces,
+    // so the table cannot drift from the struct it was generated from.
+    const append = flagByName("O_APPEND").?;
+    try std.testing.expectEqual(@as(u64, @as(u32, @bitCast(linux.O{ .APPEND = true }))), append.mask);
+    try std.testing.expectEqual(append.mask, append.value);
+
+    const cloexec = flagByName("O_CLOEXEC").?;
+    try std.testing.expectEqual(@as(u64, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))), cloexec.mask);
+
+    try std.testing.expectEqual(@as(?Flag, null), flagByName("O_NOPE"));
+}
+
+test "accmode is a masked field, not a bit" {
+    const rdonly = flagByName("O_RDONLY").?;
+    const wronly = flagByName("O_WRONLY").?;
+    const rdwr = flagByName("O_RDWR").?;
+
+    // All three share the accmode field as their mask.
+    try std.testing.expectEqual(rdonly.mask, wronly.mask);
+    try std.testing.expectEqual(rdonly.mask, rdwr.mask);
+    try std.testing.expectEqual(@as(u64, 0), rdonly.value);
+
+    // O_RDONLY is zero, so a plain `arg & bit` test could never see it. Under
+    // mask/value it reads correctly, and does not falsely match a write.
+    const ro: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .RDONLY }));
+    const wo: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY, .APPEND = true }));
+    try std.testing.expect(rdonly.holds(ro));
+    try std.testing.expect(!rdonly.holds(wo));
+    try std.testing.expect(wronly.holds(wo));
+    try std.testing.expect(flagByName("O_APPEND").?.holds(wo));
+    try std.testing.expect(!flagByName("O_TRUNC").?.holds(wo));
+}
+
+test "named scalars resolve" {
+    try std.testing.expectEqual(@as(?u64, linux.AF.INET), scalarByName("AF_INET"));
+    try std.testing.expectEqual(@as(?u64, linux.AF.UNIX), scalarByName("AF_UNIX"));
+    try std.testing.expectEqual(@as(?u64, linux.SOCK.STREAM), scalarByName("SOCK_STREAM"));
+    try std.testing.expectEqual(@as(?u64, null), scalarByName("AF_NOPE"));
 }
