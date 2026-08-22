@@ -4,8 +4,12 @@
    Rules this file follows, so it stays consistent:
      · 5 font sizes. No ad-hoc values.
      · 1 spacing scale. No ad-hoc margins.
-     · 1 divider mechanism (section + section). No <hr>.
-     · 2 button classes + 1 link. Nothing else is clickable.
+     · mono for machine facts (calls, args, ids, pids, times),
+       sans for anything a human wrote or reads as prose.
+     · 2 button classes + 1 link + 1 icon button. Nothing else
+       is clickable.
+     · Every control in a group shares one geometry; only colour
+       distinguishes them.
      · Row column widths are variables, so anything that has to
        line up with a row uses the same numbers.
    ============================================================ */
@@ -13,26 +17,25 @@
   /* surface + ink */
   --paper:   #FAF9F7;
   --paper-2: #F1EFEA;
-  --wash:    #FBEFE0;   /* halt row tint */
+  --wash:    #FBEFE0;   /* frozen row tint */
   --ink:     #141413;
   --rule:    #DDDAD2;
   --faint:   #A6A29A;
   --muted:   #6B6862;
 
-  /* semantic — three verdicts, plus taint on its own axis */
+  /* semantic — two verdicts, plus the frozen state that precedes them */
   --allow: #2F6F4E;
   --deny:  #B3261E;
   --halt:  #B4520A;
-  --taint: #5B3FA8;
 
   --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
 
   /* type scale — five sizes, nothing between */
-  --t-xs: .74rem;   /* seq, timestamps, meta, counters */
+  --t-xs: .74rem;   /* timestamps, meta, labels, badges */
   --t-sm: .84rem;   /* rows, controls, mono body */
-  --t-md: .95rem;   /* prose */
-  --t-lg: 1.15rem;  /* halt heading */
+  --t-md: .95rem;   /* prose, action buttons */
+  --t-lg: 1.15rem;  /* dock heading */
   --t-mark: 1rem;   /* wordmark */
 
   /* spacing scale */
@@ -40,47 +43,52 @@
   --s4: 1rem;   --s5: 1.5rem; --s6: 2rem;
 
   /* row grid — anything aligning to a row uses these */
-  --c-seq:  3.25rem;
-  --c-ts:   5.25rem;
-  --c-type: 6.25rem;
+  --c-ts:   4.25rem;
+  --c-mark: 6rem;
   --gap:    .75rem;
-  --indent: calc(var(--c-seq) + var(--gap));
 
-  --col: 900px;
+  /* One left edge for every line of text in the dock. The reason box needs
+     inner padding, so everything else matches it rather than the other way
+     round — otherwise the typed text sits a few pixels off every label. */
+  --field: var(--s3);
+
+  --col: 980px;
   --radius: 3px;
 
   font-size: clamp(13.5px, .3vw + 12.2px, 17px);
 }
 
 * { box-sizing: border-box; }
-html, body, #app { margin: 0; min-height: 100%; }
+html, body, #app { margin: 0; height: 100%; }
 body {
   background: var(--paper); color: var(--ink);
   font: 1rem/1.55 var(--mono);
   -webkit-font-smoothing: antialiased;
 }
+body.resizing { cursor: col-resize; user-select: none; }
 :focus-visible { outline: 2px solid var(--halt); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* The app owns the viewport and scrolls internally, so the sessions panel and
+   the halt list scroll independently and the dock keeps one fixed place. */
+.shell { display: flex; flex-direction: column; height: 100%; }
+.body  { display: flex; flex: 1; min-height: 0; position: relative; }
 
 /* ---- icons: one size, one stroke weight, everywhere ---- */
 .i {
   width: 1em; height: 1em; flex: none;
   stroke: currentColor; stroke-width: 1.6;
   stroke-linecap: round; stroke-linejoin: round;
-  fill: none; vertical-align: -.13em;
+  fill: none;
 }
 
 /* ---- header ---- */
 .topbar {
-  border-bottom: 1px solid var(--rule);
-  position: sticky; top: 0; background: var(--paper); z-index: 10;
-}
-.bar {
-  max-width: var(--col); margin: 0 auto;
+  flex: none; border-bottom: 1px solid var(--rule); background: var(--paper);
   padding: var(--s3) var(--s4);
   display: flex; align-items: center; gap: var(--s3);
 }
-.logo { width: 1.9rem; height: 1.9rem; border-radius: var(--radius); display: block; }
+.logo { width: 1.6rem; height: 1.6rem; border-radius: var(--radius); display: block; }
 .wordmark { margin: 0; font-size: var(--t-mark); font-weight: 600; letter-spacing: .04em; }
 .spacer { flex: 1; }
 .conn {
@@ -88,44 +96,91 @@ body {
   font-size: var(--t-xs); color: var(--muted);
 }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
-.conn[data-state="live"]     .dot { background: var(--allow); }
 .conn[data-state="retrying"] .dot { background: var(--halt); }
 .conn[data-state="closed"]   .dot { background: var(--deny); }
 
-/* ---- column + the single divider mechanism ---- */
-.column { max-width: var(--col); margin: 0 auto; padding: var(--s5) var(--s4) var(--s6); }
+/* ---- sessions panel ---- */
+.sidebar {
+  flex: none; min-width: 0; overflow-y: auto;
+  border-right: 1px solid var(--rule); background: var(--paper-2);
+  padding: var(--s4) 0;
+}
+.side-label {
+  font-size: var(--t-xs); font-weight: 700; color: var(--muted);
+  margin: 0 0 var(--s2); padding: 0 var(--s4);
+}
+.side-list { display: flex; flex-direction: column; }
+.side-empty {
+  font-family: var(--sans); font-size: var(--t-sm); color: var(--faint);
+  margin: 0; padding: 0 var(--s4);
+}
+
+.sess {
+  font: inherit; text-align: left; cursor: pointer;
+  background: none; border: 0; border-left: 3px solid transparent;
+  color: var(--muted); padding: var(--s2) var(--s4) var(--s2) calc(var(--s4) - 3px);
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+}
+.sess:hover { color: var(--ink); background: var(--paper); }
+.sess.is-on {
+  color: var(--ink); background: var(--paper); border-left-color: var(--ink);
+}
+.sess-top { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+.sess-name {
+  font-size: var(--t-sm); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sess.is-on .sess-name { font-weight: 600; }
+.sess-meta {
+  font-size: var(--t-xs); color: var(--faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sess-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); flex: none; }
+.sess[data-state="running"] .sess-dot { background: var(--allow); }
+.sess[data-state="pending"] .sess-dot { background: var(--halt); }
+.sess-badge {
+  font-size: var(--t-xs); font-weight: 700; color: var(--paper);
+  background: var(--halt); border-radius: 999px;
+  min-width: 1.25rem; text-align: center; padding: 0 var(--s1);
+  flex: none; margin-left: auto;
+}
+
+/* Sits over the panel's own border, so the border is the visible handle. */
+.resizer {
+  flex: none; width: 7px; margin-left: -4px; z-index: 6;
+  cursor: col-resize; background: transparent;
+}
+.resizer:hover, .resizer:focus-visible { background: var(--rule); }
+
+/* ---- main column ---- */
+.main { flex: 1; min-width: 0; overflow-y: auto; }
+.column {
+  max-width: var(--col); width: 100%; margin: 0 auto; min-height: 100%;
+  padding: var(--s5) var(--s4) 0;
+  display: flex; flex-direction: column;
+}
 .column > section + section {
-  margin-top: var(--s5); padding-top: var(--s5);
+  margin-top: var(--s4); padding-top: var(--s4);
   border-top: 1px solid var(--rule);
 }
-h2.label {
-  font-size: var(--t-sm); font-weight: 700; color: var(--ink);
-  margin: 0 0 var(--s3); letter-spacing: 0;
-}
+.pane { flex: 1; }              /* pushes the dock to the bottom when quiet */
 
 .notice {
-  font-family: var(--sans); font-size: var(--t-sm); color: var(--muted);
-  background: var(--paper-2); border-left: 3px solid var(--rule);
-  padding: var(--s2) var(--s3); margin: 0 0 var(--s2);
+  font-family: var(--sans); font-size: var(--t-sm); color: var(--deny);
+  background: var(--paper-2); border-left: 3px solid var(--deny);
+  padding: var(--s2) var(--s3); margin: 0 0 var(--s3);
 }
-.notice.warn { border-left-color: var(--halt); color: var(--halt); }
 
-/* ---- session ---- */
-.cmd { font-size: var(--t-sm); margin: 0 0 var(--s2); }
-.cmd span { color: var(--muted); }
-.desc {
-  font-family: var(--sans); font-size: var(--t-md); color: var(--muted);
-  margin: 0 0 var(--s3); max-width: 62ch;
-}
+/* ---- session header ---- */
+.cmd { font-size: var(--t-md); font-weight: 600; margin: 0 0 var(--s2); }
 .facts {
   display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4);
   list-style: none; margin: 0; padding: 0;
-  font-size: var(--t-sm); color: var(--muted);
+  font-size: var(--t-xs); color: var(--muted);
 }
 .facts b { color: var(--ink); font-weight: 600; }
-.facts .taint, .facts .taint b { color: var(--taint); }
 
-/* ---- buttons: exactly two classes, plus .link ---- */
+/* ---- buttons ---- */
 .btn {
   font: inherit; font-size: var(--t-sm); cursor: pointer;
   border-radius: var(--radius); border: 1px solid var(--rule);
@@ -137,131 +192,163 @@ h2.label {
 .btn:hover:not(:disabled) { color: var(--ink); border-color: var(--muted); }
 .btn:disabled { opacity: .4; cursor: default; }
 .btn.is-on { color: var(--ink); border-color: var(--muted); background: var(--paper-2); }
-.btn.is-on .i { color: var(--ink); }
 
+/* One geometry for every action button. Only colour separates them, so the
+   pair that resolves a halt and the one that does not are the same target. */
 .btn--action {
   font-size: var(--t-md); font-weight: 600;
-  padding: var(--s3) var(--s5);
-  border-color: currentColor; min-width: 8rem; justify-content: center;
+  padding: var(--s2) var(--s4);
+  min-width: 8rem; justify-content: center;
+  border-color: currentColor; color: var(--muted);
 }
-.btn--action.deny  { color: var(--deny); }
-.btn--action.allow { color: var(--allow); }
-.btn--action.deny:hover:not(:disabled)  { background: var(--deny);  color: var(--paper); }
-.btn--action.allow:hover:not(:disabled) { background: var(--allow); color: var(--paper); }
+.btn--action.deny    { color: var(--deny); }
+.btn--action.allow   { color: var(--allow); }
+.btn--action.halt    { color: var(--halt); }
+/* Analyze resolves nothing, so it carries no verdict colour — same size, ink
+   on the default rule, sitting beside the two that do decide. */
+.btn--action.analyze { color: var(--ink); border-color: var(--rule); }
+.btn--action:hover:not(:disabled)         { color: var(--paper); }
+.btn--action.deny:hover:not(:disabled)    { background: var(--deny); }
+.btn--action.allow:hover:not(:disabled)   { background: var(--allow); }
+.btn--action.halt:hover:not(:disabled)    { background: var(--halt); }
+.btn--action.analyze:hover:not(:disabled) { background: var(--ink); border-color: var(--ink); }
+
+.icon-btn {
+  font: inherit; cursor: pointer; color: var(--muted);
+  background: none; border: 1px solid transparent; border-radius: var(--radius);
+  padding: var(--s1); display: flex; line-height: 0;
+}
+.icon-btn:hover { color: var(--ink); border-color: var(--rule); }
+.icon-btn[aria-pressed="true"] { color: var(--ink); }
+.icon-btn .i { width: 1.1rem; height: 1.1rem; }
 
 .link {
-  font: inherit; font-size: var(--t-sm); background: none; border: 0; padding: 0;
+  font: inherit; font-size: var(--t-xs); background: none; border: 0; padding: 0;
   color: var(--ink); cursor: pointer;
   text-decoration: underline; text-underline-offset: 3px;
 }
-.link.danger { color: var(--halt); }
-.link:disabled { color: var(--muted); cursor: default; text-decoration: none; }
 
 /* ---- controls ---- */
-.controls { display: flex; flex-direction: column; gap: var(--s2); }
-.controls-row { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
-.chips { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.controls { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+.chips { display: flex; gap: var(--s2); }
 .search {
   flex: 1; min-width: 11rem; font: inherit; font-size: var(--t-sm);
   padding: var(--s1) var(--s3); color: var(--ink); background: var(--paper);
   border: 1px solid var(--rule); border-radius: var(--radius); line-height: 1.6;
 }
 .search::placeholder { color: var(--faint); }
-.follow {
-  display: flex; align-items: center; gap: var(--s2);
-  font-size: var(--t-xs); color: var(--muted); cursor: pointer; white-space: nowrap;
-}
 
-/* ---- stream ---- */
-/* Rules only earn their place once there is something between them. */
-.stream { margin-top: var(--s3); max-height: 46vh; overflow-y: auto; }
-.stream.has-rows {
-  border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
-  padding: var(--s1) 0;
-}
+/* ---- halt list ---- */
+.stream { margin-top: var(--s3); }
 .row {
+  width: 100%; font: inherit; font-size: var(--t-sm); text-align: left;
+  background: none; border: 0; border-left: 3px solid transparent;
+  cursor: pointer; color: inherit;
   display: grid;
-  grid-template-columns: var(--c-seq) var(--c-ts) var(--c-type) 1fr auto;
+  grid-template-columns: var(--c-ts) var(--c-mark) minmax(0, 1.2fr) minmax(0, 1fr) auto;
   gap: var(--gap); align-items: center;
-  font-size: var(--t-sm); padding: .12rem var(--s2) .12rem var(--s3);
-  border-left: 3px solid transparent;
+  padding: var(--s2) var(--s2) var(--s2) var(--s3);
 }
 .row:hover { background: var(--paper-2); }
-.row .seq, .row .ts { color: var(--faint); font-size: var(--t-xs); }
-.row .type { color: var(--muted); display: flex; align-items: center; gap: var(--s2); }
-.row .desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row .count { color: var(--muted); font-size: var(--t-xs); }
-.row.tainted { border-left-color: var(--taint); }
-.row.frozen { background: var(--wash); border-left-color: var(--halt); color: var(--halt); }
-.row.frozen .seq, .row.frozen .ts, .row.frozen .type { color: var(--halt); }
+.row .ts, .row .pid { color: var(--faint); font-size: var(--t-xs); }
+.row .call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .why {
+  font-family: var(--sans); font-size: var(--t-sm); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.row.is-pending { background: var(--wash); border-left-color: var(--halt); }
+.row.is-focus   { border-left-color: var(--ink); }
+.row.is-focus .call { font-weight: 600; }
 
-.v { font-size: var(--t-xs); white-space: nowrap; display: flex; align-items: center; gap: var(--s1); }
-.v-allow { color: var(--allow); } .v-deny { color: var(--deny); } .v-halt { color: var(--halt); }
+.mark {
+  font-size: var(--t-xs); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: var(--s1);
+}
+.m-halt  { color: var(--halt); font-weight: 700; }
+.m-allow { color: var(--allow); }
+.m-deny  { color: var(--deny); }
+.m-stale { color: var(--faint); }
 
 .streambar { font-size: var(--t-xs); color: var(--muted); margin: var(--s2) 0 0; }
-.empty { font-family: var(--sans); font-size: var(--t-md); color: var(--muted); padding: var(--s5) var(--s3); margin: 0; }
-
-/* ---- decision zone ---- */
-.decide-head { display: flex; align-items: baseline; gap: var(--s4); margin-bottom: var(--s3); }
-.decide-head h2 { margin: 0; font-size: var(--t-lg); font-weight: 700; color: var(--halt);
-                  display: flex; align-items: center; gap: var(--s2); }
-.frozen-for { margin-left: auto; font-size: var(--t-xs); color: var(--muted); }
-
-.field { font-size: var(--t-sm); margin: 0 0 var(--s3); }
-.field > .k {
-  font-size: var(--t-xs); color: var(--muted); font-weight: 700;
-  display: block; margin-bottom: var(--s1);
-}
-.field.inline { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s5); }
-.field.inline .k { display: inline; margin: 0 var(--s2) 0 0; font-weight: 400; }
-.field.prose { font-family: var(--sans); font-size: var(--t-md); max-width: 66ch; }
-.field b { font-weight: 600; }
-.trail { color: var(--muted); }
-.trail .arrow { color: var(--faint); margin: 0 var(--s2); }
-
-.ai { border-left: 3px solid var(--rule); padding-left: var(--s3); margin: 0 0 var(--s4); }
-.ai .verdict-line { font-size: var(--t-xs); font-weight: 700; margin: 0 0 var(--s1); color: var(--muted); }
-.ai .verdict-line.suspicious { color: var(--halt); }
-.ai .verdict-line.fits { color: var(--allow); }
-.ai .reason { font-family: var(--sans); font-size: var(--t-md); margin: 0; max-width: 66ch; }
-.ai .meta, .ai .pending { color: var(--muted); font-size: var(--t-xs); margin: var(--s1) 0 0; }
-.ai .pending { font-family: var(--sans); font-size: var(--t-md); margin: 0; }
-
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3) var(--s4); }
-.hint { font-family: var(--sans); font-size: var(--t-sm); color: var(--muted); }
-
-.inspect { margin-bottom: var(--s4); }
-.payload {
-  background: var(--paper-2); border: 1px solid var(--rule); border-radius: var(--radius);
-  padding: var(--s3); margin: var(--s2) 0; max-height: 10rem; overflow: auto;
-  font-size: var(--t-sm); white-space: pre-wrap; word-break: break-all;
-}
-.meta { font-size: var(--t-xs); color: var(--muted); margin: var(--s1) 0; }
-.note { font-family: var(--sans); font-size: var(--t-sm); color: var(--muted);
-        margin: var(--s1) 0; max-width: 60ch; }
-
-/* ---- security record: indent computed from the row grid ---- */
-.summary { font-family: var(--sans); font-size: var(--t-md); margin: 0 0 var(--s3); max-width: 66ch; }
-.summary.muted { color: var(--muted); }
-.ditem { padding: var(--s2) 0; border-bottom: 1px solid var(--rule); }
-.ditem:last-child { border-bottom: 0; }
-.ditem .row { padding-left: 0; border-left: 0; }
-.ditem .row:hover { background: none; }
-.dwhy {
+.empty {
   font-family: var(--sans); font-size: var(--t-sm); color: var(--muted);
-  margin: var(--s1) 0 0 var(--indent);
-  padding-left: var(--s3); border-left: 2px solid var(--rule); max-width: 62ch;
+  padding: var(--s4) var(--s3); margin: 0;
 }
-.dwhy.resolved { font-family: var(--mono); font-size: var(--t-xs); }
-.dwhy.resolved b { color: var(--ink); font-weight: 600; }
+.empty.big { font-size: var(--t-md); padding: var(--s6) var(--s3); max-width: 56ch; }
+.empty code { font-family: var(--mono); font-size: var(--t-sm); color: var(--ink); }
+
+/* ---- the decision dock ---- */
+/* Always in the same place: the decision when something is frozen, the record
+   of one when the operator opens a halt that is already resolved. */
+.dock {
+  position: sticky; bottom: 0; z-index: 5;
+  margin: var(--s4) calc(var(--s4) * -1) 0;
+  padding: var(--s3) var(--s4) var(--s4);
+  background: var(--paper); border-top: 1px solid var(--rule);
+  min-height: var(--s5);
+}
+.dock.is-live {
+  background: var(--paper-2); border-top: 2px solid var(--halt);
+  box-shadow: 0 -6px 18px -14px rgba(20, 20, 19, .5);
+}
+
+.dock-head {
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  gap: var(--s3); margin-bottom: var(--s3); padding-left: var(--field);
+}
+.dock-call {
+  margin: 0; font-size: var(--t-lg); font-weight: 700;
+  display: flex; align-items: center; gap: var(--s2);
+}
+.dock.is-live .dock-call { color: var(--halt); }
+.dock-args { font-size: var(--t-sm); color: var(--muted); }
+.dock-meta {
+  font-size: var(--t-xs); color: var(--muted);
+  display: inline-flex; align-items: baseline; gap: var(--s2);
+}
+
+.dock-body { display: flex; flex-direction: column; }
+
+/* Every line of text in the dock starts at --field, the reason box included,
+   so labels, prose and typed text share one left edge. */
+.dock-line {
+  font-family: var(--sans); font-size: var(--t-md);
+  margin: 0 0 var(--s3); padding-left: var(--field); max-width: 78ch;
+}
+.dock-line.mono { font-family: var(--mono); font-size: var(--t-xs); color: var(--muted); }
+.dock-line.tight { margin-bottom: 0; }   /* a label sits against its field */
+.dock-line .dim { color: var(--muted); }
+.k {
+  font-family: var(--mono); font-size: var(--t-xs); color: var(--muted);
+  font-weight: 700; display: block; margin-bottom: var(--s1);
+}
+
+/* Grows with its content; there is no handle to drag. */
+.note {
+  font-family: var(--sans); font-size: var(--t-md); line-height: 1.55;
+  width: 100%; resize: none; overflow: hidden;
+  padding: var(--s2) calc(var(--field) - 1px);   /* -1px cancels the border */
+  margin: 0 0 var(--s3);
+  color: var(--ink); background: var(--paper);
+  border: 1px solid var(--rule); border-radius: var(--radius);
+}
+.note:focus { border-color: var(--muted); }
+
+.actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2);
+  padding-left: var(--field);
+}
 
 /* ---- responsive ---- */
-@media (max-width: 720px) {
-  .row { grid-template-columns: var(--c-seq) 1fr auto; row-gap: 0; }
+@media (max-width: 760px) {
+  .sidebar { position: absolute; z-index: 20; height: 100%; }
+  .resizer { display: none; }
+  .row {
+    grid-template-columns: var(--c-mark) 1fr auto;
+    row-gap: var(--s1);
+  }
   .row .ts { display: none; }
-  .row .type, .row .desc { grid-column: 2; }
-  .stream { max-height: 40vh; }
+  .row .why { grid-column: 1 / -1; white-space: normal; }
   .btn--action { flex: 1; }
-  .hint { flex-basis: 100%; }
-  .dwhy { margin-left: var(--s3); }
+  .dock-call { font-size: var(--t-md); }
 }

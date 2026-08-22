@@ -8,12 +8,36 @@ To be clear here, there is no AI interaction in this layer. The only thing we ge
 from AI here is the responses from it from the backend, this keeps it secure from
 injections and whatnot.
 
+It is written against the locked contract in context/warden_ui_contract.txt.
+The stream is halts only. There is no per-syscall feed, no taint, and no seq.
+
 
 src/main.js
 
 The entry point. it imports the stylesheet, imports the App component, and
-mounts it into the div with id "app" that lives in index.html.
-Nothing else happens here.
+mounts it into the div with id "app" that lives in index.html. Nothing else
+happens here.
+
+index.html carries no <link rel="icon">, deliberately. An asset referenced from
+the HTML is always emitted as a separate file, which would leave the build with
+two files instead of one and break the @embedFile. The favicon is imported from
+JavaScript instead and set in an effect, so the bundler inlines it as a data URI.
+
+
+The model
+
+A watched call that policy does not auto-allow HALTS: the calling thread freezes
+in the kernel and waits for a human. Halts are the only per-call events the
+browser ever receives, and quiet is the healthy state, not a stall.
+
+A halt is pending until it is resolved. A pending halt is a frozen process, so
+pending is the only state the interface must never get wrong. `notif_id`
+identifies a halt within a session and is the correlation key for everything:
+the row's identity, the verdict POST, the analyze POST, and the resolved
+broadcast that closes it.
+
+Because a halt freezes only the calling thread, one session can have several
+pending halts at once. Pending is a set, not a single active halt.
 
 
 src/lib/events.js
@@ -21,30 +45,33 @@ src/lib/events.js
 Pure functions, no state, no imports from Svelte. This is the only file covered
 by tests.
 
-The two exported constants are FILTERABLE, which is the list of event types that
-get a filter button in the interface, and VERDICTS, which maps a verdict name to
-the little glyph and label shown beside a row. SECURITY_TYPES is the set of
-event types that must never be merged together or hidden.
+haltFrom builds the record the interface renders from a halt frame. upsertHalt
+inserts one idempotently, because the daemon replays the entire pending set on
+every connect and the same halt therefore arrives repeatedly; it re-stamps the
+connection generation but does not overwrite the row, since that would wipe
+state the browser holds locally such as an Analyze already in flight.
 
-The function salient takes an event and returns the one argument that makes it
-meaningfully different from another event of the same type. For a file operation
-that is the path, for a network operation the host, for a halt the syscall name.
-collapseKey combines the event type with that value, and collapse walks a list of
-events merging neighbouring ones that share a key into a single row carrying a
-count. Only adjacent events merge, and security-relevant types never merge at
-all, which is what stops one dangerous read of a credentials file from
-disappearing inside a run of harmless ones.
+applyResolved folds in a verdict. It tolerates a resolved for a halt it never
+saw, because resolved history is not replayed and the broadcast may be the only
+frame that ever mentions it, and it will not let a null ai_reason erase advice
+that already arrived. applyAdvice attaches AI advice and leaves the halt pending,
+which is the whole point of Analyze being non-terminal.
 
-matchesFilter decides whether an event survives the currently ticked filter
-buttons and the search box. seqGap compares the sequence number of an incoming
-event against the last one seen and returns how many were missed; because
-sequence numbers are contiguous from one, any gap means the browser lost data
-and the interface says so rather than quietly showing an incomplete picture.
+stalePending is the reconcile rule, and it is worth stating plainly. The replay
+after a connect is authoritative: every halt the daemon still holds frozen has
+just been re-sent and carries the current generation, so anything still marked
+pending with an older generation was decided while the browser was away and its
+resolved broadcast is gone. Those rows are marked, not deleted, because a frozen
+process disappearing from the list without explanation is worse than one labelled
+as decided elsewhere.
 
-formatTs and formatDuration are display helpers. describe produces the one-line
-summary shown in the middle of a row. explain produces the sentence shown
-underneath an entry in the security record, and it is worth being clear that
-this is a local switch statement returning fixed strings.
+toMs exists because ts arrives as unix seconds. Read as milliseconds every halt
+would render as 1970, so anything below a threshold no plausible millisecond
+timestamp can be under is scaled. It accepts both, so a later change of units on
+the daemon side cannot silently break every timestamp.
+
+The rest — describeHalt, sessionLabel, matchesQuery, matchesScope, formatTs,
+formatDuration — is display.
 
 
 src/lib/stream.svelte.js
@@ -53,78 +80,85 @@ All state and all network traffic. The filename has to end in .svelte.js rather
 than plain .js, because Svelte 5 only allows runes such as $state outside a
 component in files named that way. Renaming it to stream.js will break the build.
 
-The single export named store holds everything the interface renders. Its fields
-are connection, which is one of idle, connecting, live, retrying or closed;
-session, which holds the details from the session_start event including the
-policy and which capabilities the supervisor actually has; events, the retained
-list of events; counts and suppressed, which come from the periodic rollup;
-tainted and taintSource, recording whether the session has read something
-sensitive and what it was; activeHalt, the currently frozen syscall or null;
-dropped, the running total of events lost to sequence gaps; summary, the AI
-session summary; and error.
+The single export named store holds connection, which is one of idle, connecting,
+live, retrying or closed; sessions, each with its argv, root pid, exit status and
+its own list of halts; activeId, the session whose tab is showing; and error.
 
-The function connect opens an EventSource against /api/stream and registers a
-separate listener for every event type, because the server sets the SSE event
-name to the event type. That is cheaper than parsing every frame and switching
-on a field. If the connection drops, the error handler closes it and retries with
-an exponential backoff that starts at half a second and caps at ten, and it
-reconnects with a since parameter so nothing is missed. disconnect closes it
-deliberately.
+A session is created on session_started, and also created as a stub by any frame
+that names a session the browser has not seen. The reconnect replay resends
+pending halts but promises nothing about resending session_started, and a frozen
+process must never be unreachable because its opening frame was missed.
 
-Every event, whether it arrives over the network or from the mock, passes
-through ingest. That function checks for a sequence gap, updates the session
-details on a session_start, replaces the counters on a rollup without adding a
-row, sets or clears activeHalt on a halt or decision, attaches advice to the
-active halt on an ai_advice, and marks the session tainted if the event says so.
-Everything else is pushed into a buffer.
+connect opens an EventSource against /api/stream. It listens both on onmessage
+and on a named listener per type, because the frame carries `type` and the daemon
+may or may not also set the SSE event name to it; named events never reach
+onmessage, so listening both ways is the only way to work against either choice.
+A dropped connection retries with exponential backoff from half a second to ten.
 
-That buffer is the reason the interface survives a noisy process. Rather than
-appending each event to the page as it arrives, ingest collects them and a timer
-flushes the whole batch every sixty milliseconds, so a thousand events arriving
-at once cost one render instead of a thousand. The retained list is also capped
-at two thousand entries, and older ones are discarded from the front, so memory
-stays bounded no matter how long the run goes on.
+There is no since parameter and no gap arithmetic. Reconnect is handled by
+reconcile: opening the socket bumps a generation counter, every halt that arrives
+is stamped with it, and once the replay has gone quiet for a moment anything
+still pending under an older generation is marked stale.
 
-The remaining exports each make one HTTP call. decide posts a halt identifier
-and an action to /api/decision, and it treats a 409 response as success rather
-than failure, because a 409 means another browser tab resolved the same halt
-first and the correct response is to close the panel, not to show an error.
-fetchPreview gets /api/halt/<id>/preview, which returns the bytes about to be
-written and exists only in the server's memory, never in the session file.
-escalate posts to /api/halt/<id>/escalate and is the deliberate, per-halt opt-in
-that sends those bytes to the AI provider. requestDebrief posts to /api/ai and
-puts the result in store.summary. clearView empties the retained list without
-touching the file on disk, and reset returns the store to its initial state.
+That moment is the one guess in this file. The contract has the daemon replay
+and then resume live, but defines no end-of-replay marker, so the boundary is
+inferred from a window that re-arms on each incoming halt — a slow or large
+replay extends it rather than being cut short. Guessing late only delays a stale
+label; guessing early would wrongly mark a live frozen process. If the daemon
+ever emits an explicit replay-complete frame, delete the timer and use it.
+
+sendVerdict posts to /api/verdict and echoes notif_id, without which the daemon
+cannot match the reply to the frozen call. It treats 409 already_resolved as
+success rather than failure, because a 409 means another tab or operator won the
+race and the correct response is to let the resolved broadcast reconcile the
+view, not to show an error.
+
+requestAnalyze posts to /api/analyze and only marks the request in flight. The
+advice comes back on the stream as an advice frame, not in the response, and the
+halt stays frozen throughout.
 
 The browser never holds an API key and never talks to any model directly. The
-advisory that appears next to a halt is pushed down the event stream by the
-supervisor, which made that call itself.
+advice shown beside a halt is pushed down the stream by the supervisor, which
+made that call itself.
 
 
 src/App.svelte
 
-The entire interface.
+The entire interface, and it is three regions.
 
-At the top it reads the URL parameters, and holds the local interface state that does not belong
-in the store: which filters are ticked, what is in the search box, whether the
-view is following the tail of the stream, and the transient state of the halt
-panel such as the elapsed freeze timer and whether the write preview is open.
+The sessions panel is on the left, a column of sessions rather than a row of
+tabs, because a command line is long and a horizontal tab truncates it to
+uselessness. Each entry carries a state dot, the command, the session id, and a
+badge counting that session's frozen calls, so a halt in a session you are not
+looking at is still visible. A drag handle on its right edge resizes it between
+160 and 460 pixels for when a command runs long, with arrow keys as the
+keyboard equivalent, and the panel toggles off entirely from the button in the
+header when the operator wants the width for the main content.
 
-Several derived values are computed from the store. The visible list is the
-retained events run through the filter and then through collapse, trimmed to the
-last three hundred rows so the DOM stays small. The debrief list walks the events
-and keeps only the security-relevant ones, collapsing repeated executions of the
-same binary and folding each decision into the halt it resolves so that a halt
-and its outcome appear as one entry rather than drifting apart.
+The halt list is the middle region, newest first, filtered by a scope toggle and
+a search box. Every row is a halt; there is nothing else to filter by type. When
+it is empty the copy says the process is running clean, because that is what an
+empty list means here.
 
-There are four effects. The first starts either the mock or the real connection
-when the component mounts. The second watches activeHalt, resets the halt panel
-state whenever a new halt arrives, and runs the interval that counts how long the
-process has been frozen. The third handles following the tail of the stream. The
-fourth releases follow once when a halt arrives and scrolls the frozen row into
-view, so the row stays on screen while the operator reads the decision panel
-underneath it.
+The dock is the bottom region and it holds one position. When something is
+frozen it is the decision: the call, why it stopped, the AI slot, a reason box,
+and the three actions. When the operator clicks a halt that is already resolved
+it is the record of that decision instead — verdict, human reason, AI advice —
+so a halt stays readable after it is answered rather than scrolling past once.
+That is the point of the dock: Deny and Allow occupy one place on the screen and
+only one, so they are never hunted for and never move under a click.
 
+The three action buttons share one geometry, because they are one group of
+targets. Only colour separates them, and Analyze carries no verdict colour,
+because it resolves nothing.
+
+Two reason slots are rendered, never merged. human_reason comes from the dock's
+reason box, which grows with what is typed into it and has no drag handle.
+ai_reason exists only if Analyze was run and is often null.
+
+Connection state is shown only when it is not live. A working stream is the
+normal case and does not need a badge; a stream that is retrying or closed is
+not carrying halts, and that is worth the operator's eye.
 
 src/app.css
 
@@ -134,10 +168,40 @@ rules it follows, and those rules are the point: five font sizes and nothing in
 between, one spacing scale, one mechanism for drawing a divider, and two button
 classes plus a link.
 
-Three colours carry meaning: green for allowed, red for denied, amber for
-halted. Taint is violet and is deliberately not one of those three, because taint
-is not a verdict and should not look like one. It appears only as a mark in the
-left gutter of a row.
+Three colours carry meaning: green for allowed, red for denied, amber for frozen.
+Amber is not a verdict, it is the state that precedes one, so it marks rows and
+the dock but never a button that resolves.
+
+The dock is position sticky at the bottom, and the shell is a full-height flex
+column so that on a short page the dock still lands at the bottom of the screen
+rather than floating under two rows of content.
+
+
+src/lib/mock.js
+
+Enable with ?mock, and ?mock&degraded for the case where advice never returns.
+It runs two overlapping sessions with the second holding two simultaneously
+frozen threads, and it drives the same ingest path as real SSE frames. It sends
+ts in seconds and args as an array of pre-decoded strings, exactly as the
+contract specifies — if the mock is more forgiving than the daemon, integration
+fails late.
+
+Its notif_ids are fixed rather than drawn from a counter, and a second start
+replaces the first. A halt is identified by its notif_id, so restarting the mock
+has to look like the daemon's reconnect replay, the same halts arriving again
+and deduping. A counter would mint fresh ids and manufacture halts that were
+never frozen.
+
+Concurrently pending halts in the mock carry different pids, because that is the
+only thing the kernel can produce: seccomp reports the thread id, and a frozen
+thread cannot issue a second syscall while it is frozen. One pid appears twice
+only in sequence, never at once.
+
+
+test/events.test.mjs
+
+npm test. Covers the reconcile and idempotency rules, which are the ones where a
+bug leaves a frozen process unreachable, plus resolution and display.
 
 
 vite.config.js
@@ -151,15 +215,15 @@ in the dist directory, which is what Benjamin embeds.
 
 What the frontend expects from the server
 
-The contract is documented separately, but in short: the browser opens an
-EventSource against /api/stream and expects newline-delimited JSON objects framed
-as server-sent events, with the SSE event name set to the event type and the SSE
-id set to the sequence number. It posts decisions to /api/decision and expects
-200, 409 or 404. It fetches write previews from /api/halt/<id>/preview and posts
-escalations to /api/halt/<id>/escalate. It posts to /api/ai for the session
-summary.
+GET  /api/stream   SSE. session_started, halt, resolved, advice, session_ended.
+                   Every frame carries type and session_id. On every connect,
+                   replay the currently-pending halts, then resume live.
+POST /api/verdict  { session_id, notif_id, verdict, human_reason? } -> 200,
+                   or 409 { error: "already_resolved", notif_id }.
+POST /api/analyze  { session_id, notif_id } -> 200. Advice returns on the stream.
+GET  /api/sessions, /api/sessions/<id>   closed-session history from the JSONL
+                   log. Not the live path, and not yet consumed by the interface.
 
-Two things matter more than they look. Sequence numbers must be contiguous,
-because that is how the interface detects lost data. And the stream must not be
-compressed or buffered by anything in front of it, or events will arrive in
-clumps or not at all.
+One thing matters more than it looks: the stream must not be compressed or
+buffered by anything in front of it, or halts arrive in clumps or not at all —
+and a halt arriving late is a process frozen with nobody told.

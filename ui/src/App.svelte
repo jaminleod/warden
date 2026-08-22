@@ -1,12 +1,13 @@
 <script>
   import logo from './assets/warden.webp';
   import faviconUrl from './assets/warden_icon.webp';
-  import { store, ingest, connect, decide, fetchPreview, escalate, clearView }
-    from './lib/stream.svelte.js';
-  import { startMock, mockDecide, mockPreview } from './lib/mock.js';
   import {
-    collapse, matchesFilter, describe, formatTs, formatDuration,
-    FILTERABLE, VERDICTS, explain
+    store, ingest, connect, sendVerdict, requestAnalyze, selectSession
+  } from './lib/stream.svelte.js';
+  import { startMock, mockVerdict, mockAnalyze } from './lib/mock.js';
+  import {
+    SCOPES, describeHalt, sessionLabel, matchesQuery, matchesScope,
+    pendingCount, formatTs, formatDuration
   } from './lib/events.js';
 
   // The favicon is set from JS, not from index.html. Assets referenced in
@@ -24,32 +25,34 @@
   const params = new URLSearchParams(location.search);
   const MOCK = params.has('mock');
   const DEGRADED = params.has('degraded');
-  const RENDER_LIMIT = 300;
 
   // 16x16 stroke icons, drawn inline so the single-file build stays offline.
   // One geometry set, one stroke weight — see .i in app.css.
   const ICONS = {
-    halt:     'M6 4v8M10 4v8',
-    connect:  'M2 8h8M7 5l3 3-3 3M13 3v10',
-    exec:     'M3 5l3 3-3 3M8 12h5',
-    open:     'M4 2h5l3 3v9H4zM9 2v3h3',
-    read:     'M8 2v7M5 6l3 3 3-3M3 13h10',
-    write:    'M8 11V4M5 7l3-3 3 3M3 13h10',
-    decision: 'M3 8l3 3 6-6',
-    allow:    'M3 8l3 3 6-6',
-    deny:     'M4 4l8 8M12 4l-8 8'
+    halt:    'M6 4v8M10 4v8',
+    allow:   'M3 8l3 3 6-6',
+    deny:    'M4 4l8 8M12 4l-8 8',
+    stale:   'M3 8h10',
+    analyze: 'M8 2.5l1.4 3.6L13 7.5l-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z',
+    panel:   'M2.5 3h11v10h-11zM6.5 3v10'
   };
 
-  let enabled = $state(new Set(FILTERABLE));
-  let query = $state('');
-  let follow = $state(true);
-  let listEl = $state(null);
+  const SIDEBAR_MIN = 160;
+  const SIDEBAR_MAX = 460;
 
-  let elapsed = $state(0);
+  let scope = $state('all');
+  let query = $state('');
+  let sidebarOpen = $state(true);
+  let sidebarW = $state(248);
+
+  // Which halt the dock is showing. Held by notif_id rather than by index,
+  // because the list reorders as halts resolve underneath it. Any halt can be
+  // selected, resolved ones included — the dock is also the detail view.
+  let selectedId = $state(null);
+  let note = $state('');
+  let noteEl = $state(null);
   let busy = $state(false);
-  let preview = $state(null);
-  let previewOpen = $state(false);
-  let escalated = $state(false);
+  let elapsed = $state(0);
 
   $effect(() => {
     if (MOCK) {
@@ -59,129 +62,120 @@
     connect();
   });
 
+  const session = $derived(store.sessions.find((s) => s.id === store.activeId) ?? null);
+  const halts   = $derived(session?.halts ?? []);
+  const pending = $derived(halts.filter((h) => h.state === 'pending'));
+
+  const visible = $derived(
+    halts
+      .filter((h) => matchesScope(h, scope) && matchesQuery(h, query))
+      .slice()
+      .reverse()          // newest first: a frozen process is the live concern
+  );
+
+  const hidden = $derived(halts.length - visible.length);
+
+  /**
+   * The halt in the dock. An explicit selection wins, so a resolved halt can
+   * be opened and read; otherwise it falls back to the oldest frozen one, so
+   * the dock is never empty while something is waiting on a human.
+   */
+  const focused = $derived(
+    halts.find((h) => h.notif_id === selectedId) ?? pending[0] ?? null
+  );
+
+  const isFrozen = $derived(focused?.state === 'pending');
+
+  // Frozen calls the operator is not currently looking at, anywhere.
+  const elsewhere = $derived(
+    store.sessions.reduce((n, s) => n + pendingCount(s.halts), 0)
+      - (isFrozen ? 1 : 0)
+  );
+
+  // Switching halts must not carry a half-typed reason onto another frozen
+  // call, and must not leave the buttons disabled from the previous verdict.
   $effect(() => {
-    const h = store.activeHalt;
-    preview = null; previewOpen = false; escalated = false; busy = false;
-    if (!h) { elapsed = 0; return; }
-    elapsed = Date.now() - h.ts;
-    const id = setInterval(() => { elapsed = Date.now() - h.ts; }, 100);
+    focused?.notif_id;
+    note = '';
+    busy = false;
+  });
+
+  // Auto-size the reason box. Reading `note` means a programmatic reset
+  // shrinks it back, not just typing.
+  $effect(() => {
+    note;
+    if (!noteEl) return;
+    noteEl.style.height = 'auto';
+    noteEl.style.height = `${noteEl.scrollHeight}px`;
+  });
+
+  $effect(() => {
+    const h = focused;
+    if (!h || h.state !== 'pending') { elapsed = 0; return; }
+    const tick = () => { elapsed = Date.now() - h.ts; };
+    tick();
+    const id = setInterval(tick, 200);
     return () => clearInterval(id);
   });
 
-  const visible = $derived.by(() => {
-    const f = store.events.filter((e) => matchesFilter(e, enabled, query));
-    return collapse(f).slice(-RENDER_LIMIT);
-  });
-
-  const hidden  = $derived(Math.max(0, store.events.length - visible.length));
-  const noise   = $derived(Object.values(store.counts).reduce((a, n) => a + n, 0));
-  const caps    = $derived(store.session?.capabilities ?? {});
-  const policy  = $derived(store.session?.policy ?? null);
-  const ended   = $derived(store.events.some((e) => e.type === 'session_end'));
-  const halt    = $derived(store.activeHalt);
-  const isWrite = $derived(halt?.syscall === 'openat' || halt?.syscall === 'write');
-
-  const debrief = $derived.by(() => {
-    const out = [];
-    const seenExec = new Set();
-    for (const e of store.events) {
-      if (e.type === 'decision') {
-        const target = out.find((i) => i.ev.detail?.halt_id === e.detail.halt_id);
-        if (target) { target.decision = e; continue; }
-      }
-      const path = e.detail?.path;
-      const notable =
-        e.type === 'halt' || e.type === 'connect' || e.detail?.sensitive ||
-        (e.type === 'exec' && !seenExec.has(path));
-      if (!notable) continue;
-      if (e.type === 'exec') seenExec.add(path);
-      out.push({ ev: e, decision: null, why: explain(e) });
-    }
-    return out;
-  });
-
-  function toggle(t) {
-    const next = new Set(enabled);
-    next.has(t) ? next.delete(t) : next.add(t);
-    enabled = next;
+  function pickSession(id) {
+    selectSession(id);
+    selectedId = null;
   }
 
-  async function act(action) {
+  function sessionState(s) {
+    if (pendingCount(s.halts)) return 'pending';
+    return s.ended ? 'ended' : 'running';
+  }
+
+  /** Jump to the oldest frozen call anywhere, across sessions. */
+  function toFrozen() {
+    const s = store.sessions.find((x) => pendingCount(x.halts));
+    if (!s) return;
+    selectSession(s.id);
+    selectedId = s.halts.find((h) => h.state === 'pending').notif_id;
+  }
+
+  async function act(verdict) {
+    const h = focused;
+    if (!h || busy) return;
     busy = true;
-    if (MOCK) mockDecide(ingest, halt.halt_id, action, halt.ts);
-    else await decide(halt.halt_id, action);
+    if (MOCK) mockVerdict(ingest, h, verdict, note);
+    else await sendVerdict(h, verdict, note);
     busy = false;
   }
 
-  async function togglePreview() {
-    previewOpen = !previewOpen;
-    if (previewOpen && !preview) {
-      preview = MOCK ? mockPreview() : await fetchPreview(halt.halt_id);
-    }
+  async function analyze() {
+    const h = focused;
+    if (!h || h.analyzing) return;
+    if (MOCK) { h.analyzing = true; mockAnalyze(ingest, h, { degraded: DEGRADED }); }
+    else await requestAnalyze(h);
   }
 
-  async function doEscalate() {
-    escalated = true;
-    if (!MOCK) await escalate(halt.halt_id);
+  // Sidebar resize. Pointer events rather than mouse, so a trackpad drag and a
+  // touch drag take the same path, and capture so the drag survives the
+  // pointer leaving the 5px handle.
+  function startResize(e) {
+    e.preventDefault();
+    const move = (ev) => {
+      sidebarW = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, ev.clientX));
+    };
+    const stop = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      document.body.classList.remove('resizing');
+    };
+    document.body.classList.add('resizing');
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
   }
 
-  // Follow-the-tail.
-  //
-  // The `scroll` event cannot tell a user gesture from our own scrollTop
-  // write, so using it to decide whether to keep following makes the handler
-  // and the effect race over one ambiguous signal. Instead:
-  //
-  //   wheel / touch / keys  -> unambiguously the user. Only these release.
-  //   scroll                -> only ever RE-ARMS at the bottom, never releases.
-  //
-  // Because nothing can turn follow off except a deliberate gesture, the
-  // one-way latch that broke this is structurally impossible.
-  let lastTop = 0;
-
-  $effect(() => {
-    visible.length;
-    store.events.length;
-    if (!follow || !listEl) return;
-    listEl.scrollTop = listEl.scrollHeight;
-    lastTop = listEl.scrollTop;
-  });
-
-  // A halt must not scroll off screen while the human is deciding — but the
-  // old fix guarded the follow effect on `store.activeHalt`, which meant a
-  // halt (which never times out) disabled following permanently and silently.
-  // Instead: release follow once, visibly, and pin the frozen row. The
-  // checkbox unticks itself so the user can see why the stream stopped, and
-  // re-ticking it resumes normally.
-  $effect(() => {
-    if (!store.activeHalt) return;
-    follow = false;
-    queueMicrotask(() => {
-      listEl?.querySelector('.row.frozen')?.scrollIntoView({ block: 'nearest' });
-    });
-  });
-
-  function atBottom() {
-    return listEl
-      ? listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 40
-      : true;
-  }
-
-  function onScroll() {
-    if (!listEl) return;
-    lastTop = listEl.scrollTop;
-    if (atBottom()) follow = true;   // re-arm only
-  }
-
-  function onWheel(e) {
-    if (e.deltaY < 0) follow = false;
-  }
-
-  function onTouchMove() {
-    if (listEl && listEl.scrollTop < lastTop - 2) follow = false;
-  }
-
-  function onKeyDown(e) {
-    if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) follow = false;
+  function resizeKey(e) {
+    const step = e.shiftKey ? 40 : 12;
+    if (e.key === 'ArrowLeft') sidebarW = Math.max(SIDEBAR_MIN, sidebarW - step);
+    else if (e.key === 'ArrowRight') sidebarW = Math.min(SIDEBAR_MAX, sidebarW + step);
+    else return;
+    e.preventDefault();
   }
 </script>
 
@@ -189,197 +183,233 @@
   <svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d={ICONS[name]} /></svg>
 {/snippet}
 
-<header class="topbar">
-  <div class="bar">
+{#snippet stateMark(h)}
+  {#if h.state === 'pending'}
+    <span class="mark m-halt">{@render icon('halt')}frozen</span>
+  {:else if h.state === 'stale'}
+    <span class="mark m-stale">{@render icon('stale')}elsewhere</span>
+  {:else}
+    <span class="mark m-{h.verdict}">{@render icon(h.verdict ?? 'stale')}{h.verdict}</span>
+  {/if}
+{/snippet}
+
+<div class="shell">
+  <header class="topbar">
+    <button class="icon-btn" aria-pressed={sidebarOpen}
+            title={sidebarOpen ? 'Hide sessions' : 'Show sessions'}
+            onclick={() => (sidebarOpen = !sidebarOpen)}>
+      {@render icon('panel')}
+    </button>
     <img class="logo" src={logo} alt="" />
     <h1 class="wordmark">Warden</h1>
     <span class="spacer"></span>
-    <span class="conn" data-state={store.connection}>
-      <span class="dot"></span>{store.connection}
-    </span>
-  </div>
-</header>
-
-<main class="column">
-  {#if caps.ebpf === false}
-    <p class="notice">eBPF unavailable — observation limited to gated syscalls.</p>
-  {/if}
-  {#if caps.ai === false}
-    <p class="notice">AI advisory disabled. Halts still enforce; you decide alone.</p>
-  {/if}
-  {#if store.dropped > 0}
-    <p class="notice warn">{store.dropped} events lost in transit — the session file is authoritative.</p>
-  {/if}
-  {#if store.suppressed > 0}
-    <p class="notice warn">{store.suppressed} events suppressed by backpressure.</p>
-  {/if}
-
-  {#if policy}
-    <section>
-      <h2 class="label">Session</h2>
-      <p class="cmd"><span>supervising</span> {store.session.cmd.join(' ')}</p>
-      <p class="desc">{policy.description}</p>
-      <ul class="facts">
-        <li><b>{policy.allow.length}</b> allowed</li>
-        <li><b>{policy.deny.length}</b> denied</li>
-        <li>everything else <b>halts</b></li>
-        {#if store.tainted}
-          <li class="taint">tainted by <b>{store.taintSource ?? 'a sensitive read'}</b></li>
-        {/if}
-      </ul>
-    </section>
-  {/if}
-
-  <section>
-    <h2 class="label">Output</h2>
-    <div class="controls">
-      <div class="chips">
-        {#each FILTERABLE as t}
-          <button class="btn" class:is-on={enabled.has(t)} aria-pressed={enabled.has(t)}
-                  onclick={() => toggle(t)}>
-            {@render icon(t)}{t}
-          </button>
-        {/each}
-      </div>
-      <div class="controls-row">
-        <input class="search" type="search" placeholder="filter paths, hosts, syscalls…"
-               bind:value={query} />
-        <label class="follow"><input type="checkbox" bind:checked={follow} />follow</label>
-        <button class="btn" onclick={clearView} disabled={!store.events.length}>clear</button>
-      </div>
-    </div>
-
-    <div class="stream" class:has-rows={visible.length} bind:this={listEl}
-         onscroll={onScroll} onwheel={onWheel} ontouchmove={onTouchMove}
-         onkeydown={onKeyDown} tabindex="-1">
-      {#if !visible.length && store.connection === 'live'}
-        <p class="empty">No events match the current filter.</p>
-      {/if}
-      {#each visible as ev (ev.seq)}
-        <div class="row" class:tainted={ev.tainted} class:frozen={ev.seq === halt?.seq}>
-          <span class="seq">#{ev.seq}</span>
-          <span class="ts">{formatTs(ev.ts)}</span>
-          <span class="type">{@render icon(ev.type)}{ev.type}</span>
-          <span class="desc">{describe(ev)}</span>
-          {#if ev.count > 1}<span class="count">×{ev.count}</span>
-          {:else if ev.verdict}
-            <span class="v v-{ev.verdict}">{@render icon(ev.verdict)}{ev.verdict}</span>
-          {/if}
-        </div>
-      {/each}
-    </div>
-
-    {#if store.events.length}
-      <p class="streambar">
-        {store.events.length} retained
-        {#if hidden}· {hidden} filtered out{/if}
-        · {noise.toLocaleString()} routine syscalls counted
-      </p>
+    <!-- Connected is the normal case and says nothing worth a badge. Only a
+         connection that is not carrying halts is worth the operator's eye. -->
+    {#if store.connection !== 'live'}
+      <span class="conn" data-state={store.connection}>
+        <span class="dot"></span>{store.connection}
+      </span>
     {/if}
-  </section>
+  </header>
 
-  {#if halt}
-    <section aria-live="assertive">
-      <div class="decide-head">
-        <h2>{@render icon('halt')}Halted — {halt.syscall}</h2>
-        <span class="frozen-for">frozen {formatDuration(elapsed)}</span>
-      </div>
-
-      <p class="field inline">
-        {#each Object.entries(halt.args ?? {}) as [k, v]}
-          <span><span class="k">{k}</span><b>{v}</b></span>
-        {/each}
-      </p>
-
-      <p class="field prose"><span class="k">Why it stopped</span>{halt.reason}</p>
-
-      {#if halt.context?.length}
-        <p class="field trail">
-          <span class="k">Leading up to this</span>
-          {#each halt.context.slice(0, 6) as c, i}
-            {#if i}<span class="arrow">→</span>{/if}{c.type} {c.path ?? c.dst ?? ''}
-          {/each}
-        </p>
-      {/if}
-
-      {#if isWrite}
-        <div class="inspect">
-          <button class="link" onclick={togglePreview}>
-            {previewOpen ? 'Hide' : 'Inspect'} write contents
-          </button>
-          {#if previewOpen && preview}
-            <p class="meta">
-              {preview.bytes} bytes · secret pattern match:
-              {preview.secret_pattern_match ? 'yes' : 'no'}
-            </p>
-            <pre class="payload">{preview.contents}</pre>
-            <p class="note">Read from memory on this machine. Never written to the session file.</p>
-            <button class="link danger" disabled={escalated} onclick={doEscalate}>
-              {escalated ? 'Sent to AI provider' : 'Send contents to the AI provider'}
+  <div class="body">
+    {#if sidebarOpen}
+      <aside class="sidebar" style="width: {sidebarW}px">
+        <p class="side-label">Sessions</p>
+        <div class="side-list">
+          {#each store.sessions as s (s.id)}
+            {@const n = pendingCount(s.halts)}
+            <button class="sess" class:is-on={s.id === store.activeId}
+                    data-state={sessionState(s)}
+                    aria-current={s.id === store.activeId}
+                    onclick={() => pickSession(s.id)}>
+              <span class="sess-top">
+                <span class="sess-dot"></span>
+                <span class="sess-name">{sessionLabel(s)}</span>
+                {#if n}<span class="sess-badge">{n}</span>{/if}
+              </span>
+              <span class="sess-meta">
+                {s.id}{#if s.ended} · exit {s.exit ?? '?'}{/if}
+              </span>
             </button>
-            <p class="note">Once sent, the contents leave this machine and the provider controls retention.</p>
+          {/each}
+          {#if !store.sessions.length}
+            <p class="side-empty">No sessions yet.</p>
           {/if}
         </div>
-      {/if}
+      </aside>
 
-      <div class="ai">
-        {#if !halt.ai}
-          <p class="pending">Waiting for the AI advisory…</p>
-        {:else if halt.ai.status === 'ok'}
-          <p class="verdict-line {halt.ai.assessment}">AI assessment — {halt.ai.assessment}</p>
-          <p class="reason">{halt.ai.reason}</p>
-          <p class="meta">{halt.ai.model} · {halt.ai.latency_ms}ms · advisory only</p>
-        {:else}
-          <p class="pending">AI {halt.ai.status} — you decide. Enforcement is unaffected.</p>
-        {/if}
-      </div>
-
-      <div class="actions">
-        <button class="btn btn--action deny" disabled={busy} onclick={() => act('deny')}>Deny</button>
-        <button class="btn btn--action allow" disabled={busy} onclick={() => act('allow')}>Allow</button>
-        <span class="hint">The process stays frozen until you choose. There is no timeout.</span>
-      </div>
-    </section>
-  {/if}
-
-  {#if store.summary || ended}
-    <section>
-      <h2 class="label">AI summary</h2>
-      {#if store.summary}
-        <p class="summary">{store.summary}</p>
-        <p class="meta">Generated once, at session end. Advisory only — it enforced nothing.</p>
-      {:else}
-        <p class="summary muted">No AI summary. Enforcement and the record below are unaffected.</p>
-      {/if}
-    </section>
-  {/if}
-
-  <section>
-    <h2 class="label">Security record</h2>
-    {#if !debrief.length}
-      <p class="empty">Nothing security-relevant yet.</p>
+      <div class="resizer" role="separator" aria-orientation="vertical"
+           aria-label="Resize sessions panel" tabindex="0"
+           aria-valuenow={sidebarW} aria-valuemin={SIDEBAR_MIN} aria-valuemax={SIDEBAR_MAX}
+           onpointerdown={startResize} onkeydown={resizeKey}></div>
     {/if}
-    {#each debrief as item (item.ev.seq)}
-      <div class="ditem">
-        <div class="row">
-          <span class="seq">#{item.ev.seq}</span>
-          <span class="ts">{formatTs(item.ev.ts)}</span>
-          <span class="type">{@render icon(item.ev.type)}{item.ev.type}</span>
-          <span class="desc">{describe(item.ev)}</span>
-          {#if item.ev.verdict}
-            <span class="v v-{item.ev.verdict}">{@render icon(item.ev.verdict)}{item.ev.verdict}</span>
-          {/if}
-        </div>
-        {#if item.why}<p class="dwhy">{item.why}</p>{/if}
-        {#if item.decision}
-          <p class="dwhy resolved">
-            <b>{item.decision.detail.halt_id}</b>
-            resolved at #{item.decision.seq} by {item.decision.detail.by} —
-            {item.decision.detail.action}
-            after {(item.decision.detail.latency_ms / 1000).toFixed(1)}s
-          </p>
+
+    <main class="main">
+      <div class="column">
+        {#if store.error}
+          <p class="notice warn">{store.error}</p>
         {/if}
+
+        {#if !session}
+          <div class="pane">
+            <p class="empty big">
+              Waiting for a session. Run <code>warden run &lt;policy&gt; &lt;cmd&gt;</code>
+              and its halts appear here.
+            </p>
+          </div>
+        {:else}
+          <section class="meta-head">
+            <p class="cmd">{sessionLabel(session)}</p>
+            <ul class="facts">
+              <li>{session.id}</li>
+              {#if session.root_pid}<li>root pid <b>{session.root_pid}</b></li>{/if}
+              {#if session.startedTs}<li>started {formatTs(session.startedTs)}</li>{/if}
+              <li>
+                {#if session.ended}exited <b>{session.exit ?? '?'}</b>
+                {:else}<b>running</b>{/if}
+              </li>
+              <li><b>{halts.length}</b> halt{halts.length === 1 ? '' : 's'}</li>
+            </ul>
+          </section>
+
+          <section class="pane">
+            <div class="controls">
+              <div class="chips">
+                {#each SCOPES as s}
+                  <button class="btn" class:is-on={scope === s} aria-pressed={scope === s}
+                          onclick={() => (scope = s)}>{s}</button>
+                {/each}
+              </div>
+              <input class="search" type="search" bind:value={query}
+                     placeholder="filter syscalls, paths, hosts, reasons…" />
+            </div>
+
+            <div class="stream">
+              {#if !visible.length && halts.length}
+                <p class="empty">No halts match the current filter.</p>
+              {:else if !visible.length}
+                <!-- Quiet is the healthy state, not a stall. Say so. -->
+                <p class="empty big">
+                  No halts. The process is running clean — every watched call so
+                  far matched policy, and everything else passed in the kernel.
+                </p>
+              {/if}
+
+              {#each visible as h (h.notif_id)}
+                <button class="row" class:is-pending={h.state === 'pending'}
+                        class:is-focus={h.notif_id === focused?.notif_id}
+                        onclick={() => (selectedId = h.notif_id)}>
+                  <span class="ts">{formatTs(h.ts)}</span>
+                  {@render stateMark(h)}
+                  <span class="call">{describeHalt(h)}</span>
+                  <span class="why">{h.reason ?? ''}</span>
+                  <span class="pid">pid {h.pid ?? '?'}</span>
+                </button>
+              {/each}
+            </div>
+
+            {#if hidden > 0}
+              <p class="streambar">{hidden} hidden by the current filter</p>
+            {/if}
+          </section>
+        {/if}
+
+        <!--
+          The dock never leaves its place. It holds the decision when something
+          is frozen, and reads out any halt the operator opens once it is not.
+        -->
+        <section class="dock" class:is-live={isFrozen} aria-live="assertive">
+          {#if focused}
+            <div class="dock-head">
+              <h2 class="dock-call">
+                {#if isFrozen}{@render icon('halt')}{/if}{focused.syscall}
+              </h2>
+              <span class="dock-args">{focused.args.join('  ')}</span>
+              <span class="spacer"></span>
+              {#if isFrozen && pending.length > 1}
+                <span class="dock-meta">
+                  {pending.indexOf(focused) + 1} of {pending.length} frozen
+                  <button class="link" onclick={() => {
+                    const i = pending.indexOf(focused);
+                    selectedId = pending[(i + 1) % pending.length].notif_id;
+                  }}>next</button>
+                </span>
+              {/if}
+              <span class="dock-meta">
+                {#if isFrozen}frozen {formatDuration(elapsed)}
+                {:else if focused.resolvedTs}decided {formatTs(focused.resolvedTs)}
+                {/if}
+              </span>
+            </div>
+
+            <div class="dock-body">
+              {#if !isFrozen}
+                <p class="dock-line">
+                  <span class="k">Verdict</span>
+                  {#if focused.state === 'stale'}
+                    <span class="mark m-stale">{@render icon('stale')}decided elsewhere</span>
+                  {:else}
+                    <span class="mark m-{focused.verdict}">
+                      {@render icon(focused.verdict ?? 'stale')}{focused.verdict ?? 'unknown'}
+                    </span>
+                  {/if}
+                </p>
+              {/if}
+
+              <p class="dock-line">
+                <span class="k">Why it stopped</span>
+                {focused.reason ?? 'no rule matched this call'}
+              </p>
+
+              <p class="dock-line mono">
+                <span class="k">Call</span>pid {focused.pid ?? '?'} · notif {focused.notif_id}
+              </p>
+
+              {#if !isFrozen}
+                <p class="dock-line">
+                  <span class="k">Your reason</span>
+                  {#if focused.human_reason}{focused.human_reason}
+                  {:else}<span class="dim">none recorded</span>{/if}
+                </p>
+              {/if}
+
+              <p class="dock-line">
+                <span class="k">AI advice</span>
+                {#if focused.ai_reason}{focused.ai_reason}
+                {:else if focused.analyzing}<span class="dim">asking the model — the call stays frozen</span>
+                {:else}<span class="dim">not analyzed; nothing about this call left the machine</span>
+                {/if}
+              </p>
+
+              {#if isFrozen}
+                <label class="dock-line tight" for="note">
+                  <span class="k">Your reason — optional, recorded in the session log</span>
+                </label>
+                <textarea class="note" id="note" rows="1"
+                          bind:value={note} bind:this={noteEl}></textarea>
+
+                <div class="actions">
+                  <button class="btn btn--action deny" disabled={busy}
+                          onclick={() => act('deny')}>Deny</button>
+                  <button class="btn btn--action allow" disabled={busy}
+                          onclick={() => act('allow')}>Allow</button>
+                  <button class="btn btn--action analyze"
+                          disabled={focused.analyzing || busy} onclick={analyze}>
+                    {focused.analyzing ? 'Analyzing' : focused.ai_reason ? 'Re-analyze' : 'Analyze'}
+                  </button>
+                </div>
+              {:else if elsewhere > 0}
+                <div class="actions">
+                  <button class="btn btn--action halt" onclick={toFrozen}>
+                    {@render icon('halt')}{elsewhere} frozen
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </section>
       </div>
-    {/each}
-  </section>
-</main>
+    </main>
+  </div>
+</div>

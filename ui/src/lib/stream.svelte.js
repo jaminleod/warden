@@ -1,207 +1,260 @@
 // Reactive session state + SSE client.
 // MUST be named *.svelte.js — runes do not work in a plain .js file.
 
-import { seqGap } from './events.js';
+import {
+  toMs, upsertHalt, applyResolved, applyAdvice, stalePending, pendingCount
+} from './events.js';
 
-/** Hard cap on retained events. Bounds memory regardless of process volume. */
-const MAX_EVENTS = 2000;
-/** Flush interval for batched renders. One paint per frame-ish, not per event. */
-const FLUSH_MS = 60;
+/**
+ * How long after a (re)connect to keep accepting the replay before treating
+ * the pending set as settled.
+ *
+ * The contract has the daemon replay every currently-pending halt on connect
+ * and then resume live, but it defines no end-of-replay marker, so the UI has
+ * to infer the boundary. The window re-arms on each incoming halt, so a slow
+ * or large replay extends it rather than being cut in half. Guessing late is
+ * harmless (a stale row is marked a beat later); guessing early is not, so
+ * this is deliberately generous.
+ */
+const REPLAY_WINDOW_MS = 750;
+
+/** Reconnect backoff, in ms. */
+const BACKOFF_MIN = 500;
+const BACKOFF_MAX = 10_000;
 
 export const store = $state({
-  connection: 'idle',      // idle | connecting | live | retrying | closed
-  session: null,           // session_start detail
-  events: [],
-  counts: {},              // cumulative rollup counters
-  suppressed: 0,
-  tainted: false,
-  taintSource: null,
-  activeHalt: null,        // { ...haltDetail, seq, ts, ai }
-  dropped: 0,              // events lost to seq gaps
-  summary: null,           // AI debrief text
+  connection: 'idle',   // idle | connecting | live | retrying | closed
+  sessions: [],         // ordered by first appearance
+  activeId: null,       // session_id of the visible tab
   error: null
 });
 
 let es = null;
-let lastSeq = null;
-let pending = [];
-let flushTimer = null;
-let backoff = 500;
+let gen = 0;                  // connection generation, bumped on every open
+let reconcileTimer = null;
+let backoff = BACKOFF_MIN;
 
-function flush() {
-  flushTimer = null;
-  if (!pending.length) return;
-  const batch = pending;
-  pending = [];
-  store.events.push(...batch);
-  if (store.events.length > MAX_EVENTS) {
-    store.events.splice(0, store.events.length - MAX_EVENTS);
-  }
-}
+/* ---------------------------------------------------------------- sessions */
 
-function schedule() {
-  if (flushTimer === null) flushTimer = setTimeout(flush, FLUSH_MS);
+function blankSession(id) {
+  return {
+    id,
+    root_pid: null,
+    argv: [],
+    startedTs: null,
+    endedTs: null,
+    exit: null,
+    ended: false,
+    halts: []
+  };
 }
 
 /**
- * The single entry point for every event, real or mocked. Exported so the
- * mock driver exercises the exact same path as the SSE client — if the mock
- * had its own reducer, the two would drift and integration would fail late.
+ * A halt can arrive for a session this tab never saw open: the reconnect
+ * replay resends pending halts but says nothing about resending
+ * session_started. A stub keeps the halt addressable — a frozen process must
+ * never be unreachable because its opening frame was missed.
  */
-export function ingest(ev) {
-  const gap = seqGap(lastSeq, ev);
-  if (gap > 0) store.dropped += gap;
-  lastSeq = ev.seq;
-
-  switch (ev.type) {
-    case 'session_start':
-      store.session = ev.detail;
-      break;
-
-    case 'rollup':
-      store.counts = ev.detail.counts ?? {};
-      store.suppressed = ev.detail.suppressed ?? 0;
-      return; // never enters the event list
-
-    case 'halt':
-      store.activeHalt = { ...ev.detail, seq: ev.seq, ts: ev.ts, ai: null };
-      break;
-
-    case 'ai_advice':
-      if (store.activeHalt?.halt_id === ev.detail.halt_id) {
-        store.activeHalt.ai = ev.detail;
-      }
-      break;
-
-    case 'decision':
-      if (store.activeHalt?.halt_id === ev.detail.halt_id) {
-        store.activeHalt = null;
-      }
-      break;
+function ensureSession(id) {
+  let s = store.sessions.find((x) => x.id === id);
+  if (!s) {
+    s = blankSession(id);
+    store.sessions.push(s);
+    if (store.activeId === null) store.activeId = id;
   }
-
-  // Taint is a property of the event that caused it, not of every event.
-  if (ev.tainted && !store.tainted) {
-    store.tainted = true;
-    store.taintSource = ev.detail?.path ?? null;
-  }
-
-  pending.push(ev);
-  schedule();
+  return s;
 }
 
-const TYPES = [
-  'session_start', 'session_end', 'exec', 'open',
-  'connect', 'halt', 'ai_advice', 'decision', 'rollup'
-];
+export function selectSession(id) {
+  store.activeId = id;
+}
+
+export const activeSession = () =>
+  store.sessions.find((s) => s.id === store.activeId) ?? null;
+
+/* ------------------------------------------------------------------ ingest */
+
+/**
+ * The single entry point for every frame, real or mocked. Exported so the
+ * mock driver exercises this exact path — a mock with its own reducer drifts
+ * from the real one and integration fails late.
+ */
+export function ingest(ev) {
+  if (!ev || typeof ev !== 'object' || !ev.session_id) return;
+  const s = ensureSession(ev.session_id);
+
+  switch (ev.type) {
+    case 'session_started':
+      s.root_pid = ev.root_pid ?? null;
+      s.argv = Array.isArray(ev.argv) ? ev.argv : [];
+      s.startedTs = toMs(ev.ts);
+      break;
+
+    case 'halt':
+      upsertHalt(s.halts, ev, gen);
+      armReconcile();     // a live replay keeps the window open
+      break;
+
+    case 'resolved':
+      applyResolved(s.halts, ev);
+      break;
+
+    case 'advice':
+      applyAdvice(s.halts, ev);
+      break;
+
+    case 'session_ended':
+      s.ended = true;
+      s.exit = ev.exit ?? null;
+      s.endedTs = toMs(ev.ts);
+      // The process is gone, so nothing is frozen any more. Any halt still
+      // marked pending was resolved without this tab seeing the broadcast.
+      for (const h of s.halts) if (h.state === 'pending') h.state = 'stale';
+      break;
+  }
+}
+
+/* --------------------------------------------------------------- reconcile */
+
+function armReconcile() {
+  clearTimeout(reconcileTimer);
+  reconcileTimer = setTimeout(reconcile, REPLAY_WINDOW_MS);
+}
+
+/**
+ * The post-connect replay is authoritative. Every pending halt the daemon
+ * still holds has just been re-sent and re-stamped with the current
+ * generation; anything left carrying an older one was decided while this
+ * browser was away. Mark it, do not delete it.
+ */
+function reconcile() {
+  reconcileTimer = null;
+  for (const s of store.sessions) {
+    for (const h of stalePending(s.halts, gen)) h.state = 'stale';
+  }
+}
+
+/* -------------------------------------------------------------------- SSE  */
+
+const TYPES = ['session_started', 'halt', 'resolved', 'advice', 'session_ended'];
 
 export function connect(url = '/api/stream') {
-  disconnect();
+  closeSocket();
   store.connection = 'connecting';
-  const qs = lastSeq === null ? '' : `?since=${lastSeq}`;
-  es = new EventSource(url + qs);
+  es = new EventSource(url);
 
   es.onopen = () => {
+    gen += 1;                 // everything replayed from here is current
     store.connection = 'live';
     store.error = null;
-    backoff = 500;
+    backoff = BACKOFF_MIN;
+    armReconcile();           // fires even if the replay is empty
   };
 
-  // Server sets the SSE event name to the event `type`, so subscribe per type
-  // rather than parsing and switching on every frame.
-  for (const t of TYPES) {
-    es.addEventListener(t, (e) => {
-      try { ingest(JSON.parse(e.data)); } catch { /* malformed frame */ }
-    });
-  }
+  const handle = (raw) => {
+    try { ingest(JSON.parse(raw)); } catch { /* malformed frame */ }
+  };
+
+  // The frame carries `type`, and the daemon may also set the SSE event name
+  // to it. Named events never reach onmessage, so listening both ways is not
+  // double handling — it is the only way to work against either choice.
+  es.onmessage = (e) => handle(e.data);
+  for (const t of TYPES) es.addEventListener(t, (e) => handle(e.data));
 
   es.onerror = () => {
+    if (!es) return;
     store.connection = 'retrying';
-    es?.close();
-    es = null;
+    closeSocket();
     setTimeout(() => connect(url), backoff);
-    backoff = Math.min(backoff * 2, 10000);
+    backoff = Math.min(backoff * 2, BACKOFF_MAX);
   };
+}
+
+function closeSocket() {
+  if (!es) return;
+  es.onerror = null;          // close() must not re-enter the retry path
+  es.close();
+  es = null;
 }
 
 export function disconnect() {
-  es?.close();
-  es = null;
-  if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+  closeSocket();
+  clearTimeout(reconcileTimer);
+  reconcileTimer = null;
   store.connection = 'closed';
 }
 
-/**
- * Resolve a halt. Returns { ok, error }.
- * A 409 means another client won the race — not a failure to surface as one.
- */
-export async function decide(haltId, action) {
+/* ------------------------------------------------------------------- POSTs */
+
+async function post(path, body) {
   try {
-    const res = await fetch('/api/decision', {
+    const res = await fetch(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ halt_id: haltId, action })
+      body: JSON.stringify(body)
     });
-    const body = await res.json().catch(() => ({}));
-    if (res.status === 409) {
-      store.activeHalt = null;
-      return { ok: true, raced: true, action: body.action };
-    }
-    if (!res.ok) return { ok: false, error: body.error ?? `http_${res.status}` };
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: 'unreachable' };
+    const payload = await res.json().catch(() => ({}));
+    return { status: res.status, ok: res.ok, payload };
+  } catch {
+    return { status: 0, ok: false, payload: { error: 'unreachable' } };
   }
 }
 
 /**
- * Transient write-contents preview. In-memory on the server only; never
- * persisted to the session file, 404s once the halt resolves.
+ * Resolve a pending halt. `notif_id` must echo the halt or the daemon cannot
+ * match it to the frozen call.
+ *
+ * A 409 `already_resolved` means another tab or operator got there first.
+ * That is a benign race, not a failure: the `resolved` broadcast is the
+ * source of truth and reconciles this tab either way.
  */
-export async function fetchPreview(haltId) {
-  const res = await fetch(`/api/halt/${haltId}/preview`);
-  if (!res.ok) return null;
-  return res.json();
+export async function sendVerdict(halt, verdict, human_reason) {
+  const body = {
+    session_id: halt.session_id,
+    notif_id: halt.notif_id,
+    verdict
+  };
+  const note = (human_reason ?? '').trim();
+  if (note) body.human_reason = note;
+
+  const { status, ok, payload } = await post('/api/verdict', body);
+  if (status === 409) return { ok: true, raced: true };
+  if (!ok) {
+    store.error = payload.error ?? `verdict failed (http ${status})`;
+    return { ok: false, error: store.error };
+  }
+  store.error = null;
+  return { ok: true };
 }
 
-/** Opt-in, per-halt: send this one payload to the AI provider. */
-export async function escalate(haltId) {
-  const res = await fetch(`/api/halt/${haltId}/escalate`, { method: 'POST' });
-  return res.ok ? res.json() : null;
+/**
+ * Ask for AI advice on a pending halt. Explicit operator action, never
+ * automatic, and NOT a verdict — the halt stays frozen and the human still
+ * chooses. The advice arrives as an `advice` frame on the stream, not in
+ * this response, so all this does is mark the request in flight.
+ */
+export async function requestAnalyze(halt) {
+  halt.analyzing = true;
+  const { ok, status, payload } = await post('/api/analyze', {
+    session_id: halt.session_id,
+    notif_id: halt.notif_id
+  });
+  if (!ok) {
+    halt.analyzing = false;
+    store.error = payload.error ?? `analyze failed (http ${status})`;
+    return { ok: false, error: store.error };
+  }
+  return { ok: true };
 }
+
+/* ------------------------------------------------------------------ totals */
+
+export const totalPending = () =>
+  store.sessions.reduce((n, s) => n + pendingCount(s.halts), 0);
 
 export function reset() {
-  lastSeq = null;
-  pending = [];
-  Object.assign(store, {
-    session: null, events: [], counts: {}, suppressed: 0,
-    tainted: false, taintSource: null, activeHalt: null, dropped: 0,
-    summary: null, error: null
-  });
-}
-
-/** Ask the server for the plain-English session summary. */
-export async function requestDebrief() {
-  try {
-    const res = await fetch('/api/ai', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ scope: 'debrief' })
-    });
-    const body = await res.json();
-    if (body.ok) store.summary = body.summary;
-    return body;
-  } catch {
-    return { ok: false, error: 'unreachable' };
-  }
-}
-
-/**
- * Clear the retained view only. The session file on disk is untouched and
- * remains the authoritative record — this is a display convenience, not a
- * delete. seq continues from where it was so gap detection still works.
- */
-export function clearView() {
-  store.events.length = 0;
-  store.dropped = 0;
+  clearTimeout(reconcileTimer);
+  reconcileTimer = null;
+  gen = 0;
+  Object.assign(store, { sessions: [], activeId: null, error: null });
 }
