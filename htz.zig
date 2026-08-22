@@ -15,6 +15,7 @@ pub const Status = enum(u16) {
     forbidden = 403,
     not_found = 404,
     method_not_allowed = 405,
+    conflict = 409,
     header_fields_too_large = 431,
     internal_error = 500,
 
@@ -26,6 +27,7 @@ pub const Status = enum(u16) {
             .forbidden => "Forbidden",
             .not_found => "Not Found",
             .method_not_allowed => "Method Not Allowed",
+            .conflict => "Conflict",
             .header_fields_too_large => "Request Header Fields Too Large",
             .internal_error => "Internal Error",
         };

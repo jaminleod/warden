@@ -13,6 +13,11 @@ const BPF = linux.BPF;
 
 const frontend_html = @embedFile("ui/dist/index.html");
 
+/// Where the daemon serves the UI and the API. One place, because the launcher
+/// tells the operator where to go and answering there is what unfreezes a run.
+const ui_port = 7878;
+const ui_url = "http://127.0.0.1:7878";
+
 fn failed(rc: usize) bool {
     return @as(isize, @bitCast(rc)) < 0;
 }
@@ -130,6 +135,65 @@ fn nearestSyscall(name: []const u8) ?[]const u8 {
 /// equal. Single-bit flags have mask == value; a multi-bit field like O_ACCMODE
 /// carries the whole field, which is what makes O_RDONLY (zero) testable at all
 /// rather than silently unsatisfiable under a plain bit test.
+/// Which argument carries a path, per syscall, for display only.
+///
+/// A bare watchlist entry has no predicates, so nothing asks for a path and
+/// the most useful fact about the halt — what it was about to run, or open —
+/// would be missing from the event. This is not policy: it never decides
+/// anything, and a slot that cannot be read here is not the unreadable
+/// argument that halts a call.
+const path_args = std.StaticStringMap(u3).initComptime(.{
+    .{ "execve", 0 },       .{ "execveat", 1 },
+    .{ "open", 0 },         .{ "openat", 1 },
+    .{ "openat2", 1 },      .{ "creat", 0 },
+    .{ "stat", 0 },         .{ "lstat", 0 },
+    .{ "newfstatat", 1 },   .{ "statx", 1 },
+    .{ "access", 0 },       .{ "faccessat", 1 },
+    .{ "faccessat2", 1 },   .{ "readlink", 0 },
+    .{ "readlinkat", 1 },   .{ "mkdir", 0 },
+    .{ "mkdirat", 1 },      .{ "rmdir", 0 },
+    .{ "unlink", 0 },       .{ "unlinkat", 1 },
+    .{ "rename", 0 },       .{ "renameat", 1 },
+    .{ "renameat2", 1 },    .{ "link", 0 },
+    .{ "linkat", 1 },       .{ "symlink", 1 },
+    .{ "symlinkat", 2 },    .{ "chdir", 0 },
+    .{ "chroot", 0 },       .{ "chmod", 0 },
+    .{ "fchmodat", 1 },     .{ "chown", 0 },
+    .{ "lchown", 0 },       .{ "fchownat", 1 },
+    .{ "truncate", 0 },     .{ "mknod", 0 },
+    .{ "mknodat", 1 },      .{ "utimensat", 1 },
+    .{ "statfs", 0 },       .{ "getxattr", 0 },
+    .{ "lgetxattr", 0 },    .{ "setxattr", 0 },
+    .{ "lsetxattr", 0 },    .{ "listxattr", 0 },
+    .{ "removexattr", 0 },  .{ "swapon", 0 },
+    .{ "swapoff", 0 },      .{ "acct", 0 },
+    .{ "pivot_root", 0 },   .{ "umount2", 0 },
+    .{ "inotify_add_watch", 1 },
+    .{ "name_to_handle_at", 1 },
+});
+
+/// The argument holding the directory a relative path resolves against. Only
+/// the *at family has one; everywhere else a relative path resolves against the
+/// process's working directory.
+///
+/// This is a table rather than "the argument before the path" because two
+/// entries would break that rule: symlink's path argument is at index 1 and
+/// index 0 is the link target, and inotify_add_watch's index 0 is the inotify
+/// descriptor. Both resolve against the cwd.
+const dir_args = std.StaticStringMap(u3).initComptime(.{
+    .{ "execveat", 0 },   .{ "openat", 0 },
+    .{ "openat2", 0 },    .{ "newfstatat", 0 },
+    .{ "statx", 0 },      .{ "faccessat", 0 },
+    .{ "faccessat2", 0 }, .{ "readlinkat", 0 },
+    .{ "mkdirat", 0 },    .{ "unlinkat", 0 },
+    .{ "renameat", 0 },   .{ "renameat2", 0 },
+    .{ "linkat", 0 },     .{ "symlinkat", 1 },
+    .{ "fchmodat", 0 },   .{ "fchownat", 0 },
+    .{ "mknodat", 0 },    .{ "utimensat", 0 },
+    .{ "name_to_handle_at", 0 },
+});
+
+
 const Flag = struct {
     name: []const u8,
     mask: u64,
@@ -277,7 +341,13 @@ const Entry = struct {
 };
 
 const Policy = struct {
+    /// The handle `warden run <name>` uses. Absent on PUT, where the path
+    /// carries it, so the store supplies it rather than the body.
+    name: ?[]const u8 = null,
     describe: []const u8,
+    /// Validate and compile, store nothing. For an editor asking "does this
+    /// compile" without saving half-written policies.
+    dry_run: bool = false,
     watchlist: []const Entry,
 };
 
@@ -339,6 +409,12 @@ const Watch = struct {
     filter: Filter,
     reason: ?[]const u8,
     clauses: []const Clause,
+    /// The slot to resolve for display when no rule asks for one. See
+    /// `path_args`.
+    shows: ?u3,
+    /// The slot holding the directory a relative path resolves against. See
+    /// `dir_args`.
+    dir: ?u3 = null,
 };
 
 const Program = struct {
@@ -464,12 +540,44 @@ fn scalarOperand(v: std.json.Value, loc: Loc, f: *Faults) ?u64 {
     };
 }
 
+/// A policy name is the handle `warden run <name>` takes and the basename of
+/// the file it is stored under, so the charset is what can be both without
+/// ambiguity. Lower case only, because a store that is case-sensitive on one
+/// filesystem and not on another is a store with two policies sometimes.
+const max_policy_name = 64;
+
+fn validateName(name: []const u8, faults: *Faults) void {
+    const loc: Loc = .{ .field = "name" };
+    if (name.len == 0) return faults.add(loc, "required, and must not be empty", .{});
+    if (name.len > max_policy_name)
+        return faults.add(loc, "at most {d} characters", .{max_policy_name});
+    for (name) |c| switch (c) {
+        'a'...'z', '0'...'9', '-' => {},
+        else => return faults.add(loc, "must be lower-case a-z, 0-9 and - only", .{}),
+    };
+}
+
 fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
+
+    if (policy.name) |n| validateName(n, faults);
+    if (policy.describe.len == 0) faults.add(
+        .{ .field = "describe" },
+        "required, and must not be empty; it is what the AI is told the program is for",
+        .{},
+    );
+    // A watchlist with no entries installs a filter that notifies on nothing,
+    // which is a supervisor that supervises nothing. Refuse it rather than run
+    // a session that can never surface a call.
+    if (policy.watchlist.len == 0) faults.add(
+        .{ .field = "watchlist" },
+        "required, and must not be empty",
+        .{},
+    );
 
     // Entries that fault are dropped, so what compiles is a prefix of this.
     const room = try a.alloc(Watch, policy.watchlist.len);
@@ -504,17 +612,16 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
             break;
         };
 
+        // Omitted and empty mean the same thing: no rules, so nothing matches
+        // and every occurrence halts. An editor with an "add rule" button
+        // serialises [] for a row the author left bare, and that row is a
+        // legitimate policy: watch this call, halt on all of it.
         const rules = entry.rules orelse &[_]Rule{};
-        // "no rules" means nothing matches, which under deny means nothing
-        // ever halts: a watch that notifies on every call and always continues.
+        // Under deny, though, nothing matching means nothing ever halts: a
+        // watch that notifies on every call and always continues.
         if (rules.len == 0 and entry.filter == .deny) faults.add(
             .{ .entry = .{ .at = ei, .field = "filter" } },
             "\"deny\" with no rules never halts",
-            .{},
-        );
-        if (entry.rules != null and rules.len == 0) faults.add(
-            .{ .entry = .{ .at = ei, .field = "rules" } },
-            "\"rules\": [] never matches; omit the key to halt every call",
             .{},
         );
 
@@ -638,6 +745,8 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
             .filter = entry.filter,
             .reason = if (entry.reason) |r| try a.dupe(u8, r) else null,
             .clauses = clauses,
+            .shows = path_args.get(entry.syscall),
+            .dir = dir_args.get(entry.syscall),
         };
         kept += 1;
     }
@@ -679,6 +788,35 @@ const Verdict = enum { cont, halt };
 const CallView = struct {
     args: [6]u64,
     paths: [6]?[]const u8 = @splat(null),
+    /// Which slots a path predicate asked about. A slot nobody asked about is
+    /// not the same fact as one that could not be read, and connect, socket
+    /// and bind have no path at all; without this the two share an encoding.
+    wanted: [6]bool = @splat(false),
+
+    /// The slot to show when no rule asked for one. Never decides anything.
+    shown: ?u3 = null,
+
+    /// The path this call is about: the first slot a rule asked for and the
+    /// daemon could read, falling back to the one the syscall is known to
+    /// carry. Which slot it is follows the policy where there is one, since
+    /// execve carries it in arg0 and openat in arg1.
+    fn path(v: CallView) ?[]const u8 {
+        for (v.wanted, 0..) |w, i| {
+            if (w) if (v.paths[i]) |p| return p;
+        }
+        if (v.shown) |i| return v.paths[i];
+        return null;
+    }
+
+    /// A path was asked for and could not be read. That is why the call is on
+    /// screen at all: unreadable is neither match nor miss, and halts under
+    /// either filter.
+    fn unread(v: CallView) bool {
+        for (v.wanted, 0..) |w, i| {
+            if (w and v.paths[i] == null) return true;
+        }
+        return false;
+    }
 };
 
 fn argsOf(d: SECCOMP.data) [6]u64 {
@@ -932,28 +1070,52 @@ fn writeJsonString(w: *std.Io.Writer, text: []const u8) !void {
     try w.writeByte('"');
 }
 
+/// A frozen or continued call, as protocol's Event. `notif_id` names the call
+/// for the life of the halt, and it is the daemon's own per-session counter
+/// rather than the kernel's notification id. The kernel seeds that id with a
+/// random u64, and a JSON number above 2^53 does not survive a JavaScript
+/// client's parse: the id came back rounded, named no frozen call, and every
+/// decision missed. It is not a stream position either; the SSE id: line
+/// carries that separately.
 const EventInput = struct {
     session: u64,
-    seq: u64,
+    notif_id: u64,
     pid: u32,
     nr: u32,
     syscall: []const u8,
     verdict: []const u8,
     path: ?[]const u8,
+    /// A path argument was asked for and could not be read out of the target.
+    /// Distinct from a call that has no path argument, where both are null.
+    path_unread: bool = false,
     reason: ?[]const u8,
+    ai_reason: ?[]const u8 = null,
+    human_reason: ?[]const u8 = null,
 };
+
+fn writeJsonOptional(w: *std.Io.Writer, text: ?[]const u8) !void {
+    if (text) |t| try writeJsonString(w, t) else try w.writeAll("null");
+}
+
+fn writeEvent(w: *std.Io.Writer, io: std.Io, e: EventInput) !void {
+    try w.print("{{\"session\":{d},\"notif_id\":{d},\"time_ms\":{d},\"pid\":{d},\"nr\":{d},\"syscall\":", .{
+        e.session, e.notif_id, nowMs(io), e.pid, e.nr,
+    });
+    try writeJsonString(w, e.syscall);
+    try w.print(",\"verdict\":\"{s}\",\"path\":", .{e.verdict});
+    try writeJsonOptional(w, e.path);
+    try w.print(",\"path_unread\":{s},\"reason\":", .{if (e.path_unread) "true" else "false"});
+    try writeJsonOptional(w, e.reason);
+    try w.writeAll(",\"ai_reason\":");
+    try writeJsonOptional(w, e.ai_reason);
+    try w.writeAll(",\"human_reason\":");
+    try writeJsonOptional(w, e.human_reason);
+    try w.writeByte('}');
+}
 
 fn formatEvent(io: std.Io, buf: []u8, e: EventInput) []const u8 {
     var w = std.Io.Writer.fixed(buf);
-    w.print("{{\"session\":{d},\"seq\":{d},\"time_ms\":{d},\"pid\":{d},\"nr\":{d},\"syscall\":", .{
-        e.session, e.seq, nowMs(io), e.pid, e.nr,
-    }) catch return buf[0..0];
-    writeJsonString(&w, e.syscall) catch return buf[0..0];
-    w.print(",\"verdict\":\"{s}\",\"path\":", .{e.verdict}) catch return buf[0..0];
-    if (e.path) |pp| writeJsonString(&w, pp) catch return buf[0..0] else w.writeAll("null") catch return buf[0..0];
-    w.writeAll(",\"reason\":") catch return buf[0..0];
-    if (e.reason) |r| writeJsonString(&w, r) catch return buf[0..0] else w.writeAll("null") catch return buf[0..0];
-    w.writeByte('}') catch return buf[0..0];
+    writeEvent(&w, io, e) catch return buf[0..0];
     return w.buffered();
 }
 
@@ -965,15 +1127,483 @@ fn formatEvent(io: std.Io, buf: []u8, e: EventInput) []const u8 {
 // condition variable: a reader must never be able to stall the supervisor, and
 // the supervisor holds a frozen syscall while it runs.
 
+// A halted call is frozen in the kernel with no deadline, so what parks is the
+// reply, not a thread: the supervisor records the call, goes back to its poll
+// loop, and answers the kernel when the verdict arrives on an HTTP thread.
+// Only a supervisor claims or frees a slot, so every critical section here is
+// a bounded scan and nothing ever waits holding the lock.
+
+const max_pending = 16;
+const max_path_slot = 512;
+const max_note = 256;
+
+const Halt = struct {
+    live: bool = false,
+    decided: bool = false,
+    allow: bool = false,
+    session: u64 = 0,
+    /// What the wire calls this call. Small and per-session, so it survives a
+    /// JSON client that holds numbers as doubles.
+    notif_id: u64 = 0,
+    /// What the kernel calls it. Never leaves this process: it is only ever an
+    /// argument to NOTIF_SEND and NOTIF_ID_VALID.
+    kernel_id: u64 = 0,
+    pid: u32 = 0,
+    nr: u32 = 0,
+    /// Into the compiled program's arena, which outlives every session on it.
+    syscall: []const u8 = "",
+    reason: ?[]const u8 = null,
+    /// The path is read into per-call scratch that the next notification
+    /// reuses, so a frozen call has to keep its own copy.
+    path_buf: [max_path_slot]u8 = @splat(0),
+    path_len: usize = 0,
+    path_known: bool = false,
+    path_unread: bool = false,
+    note_buf: [max_note]u8 = @splat(0),
+    note_len: usize = 0,
+
+    fn path(h: *const Halt) ?[]const u8 {
+        return if (h.path_known) h.path_buf[0..h.path_len] else null;
+    }
+
+    fn note(h: *const Halt) ?[]const u8 {
+        return if (h.note_len == 0) null else h.note_buf[0..h.note_len];
+    }
+
+    /// The call as an event. ai_reason and human_reason are the caller's to
+    /// fill: they follow the operator's action, not the frozen call.
+    fn event(h: *const Halt, verdict: []const u8) EventInput {
+        return .{
+            .session = h.session,
+            .notif_id = h.notif_id,
+            .pid = h.pid,
+            .nr = h.nr,
+            .syscall = h.syscall,
+            .verdict = verdict,
+            .path = h.path(),
+            .path_unread = h.path_unread,
+            .reason = h.reason,
+        };
+    }
+};
+
+const max_sessions = 32;
+const max_cwd = 256;
+const max_argv_json = 512;
+
+/// A governed run. The stream names a session on every event and nothing else,
+/// so this is where what a session actually is lives: which policy governs it,
+/// what was run, and how it ended.
+const Session = struct {
+    live: bool = false,
+    id: u64 = 0,
+    root_pid: u32 = 0,
+    started_ms: i64 = 0,
+    ended: bool = false,
+    ended_ms: i64 = 0,
+    exit_known: bool = false,
+    exit_code: i32 = 0,
+    policy_buf: [max_policy_name]u8 = @splat(0),
+    policy_len: usize = 0,
+    cwd_buf: [max_cwd]u8 = @splat(0),
+    cwd_len: usize = 0,
+    /// argv as a JSON array, rendered once at attach so the endpoint can hand
+    /// it straight back without re-escaping.
+    argv_buf: [max_argv_json]u8 = @splat(0),
+    argv_len: usize = 0,
+
+    fn policy(x: *const Session) []const u8 {
+        return x.policy_buf[0..x.policy_len];
+    }
+};
+
 const Daemon = struct {
     io: std.Io,
+    gpa: std.mem.Allocator,
+    store: Store,
     feed: Feed = .{},
     sessions: std.atomic.Value(u64) = .init(0),
+    halts_lock: SpinLock = .{},
+    halts: [max_pending]Halt = @splat(.{}),
+    session_lock: SpinLock = .{},
+    session_table: [max_sessions]Session = @splat(.{}),
 
     fn nextSession(d: *Daemon) u64 {
         return d.sessions.fetchAdd(1, .monotonic) + 1;
     }
+
+    /// Record a run. The oldest ended session is evicted when the table is
+    /// full: a live one is never dropped, since something still refers to it.
+    fn openSession(d: *Daemon, id: u64, policy: []const u8, hello: Hello, argv_json: []const u8) void {
+        d.session_lock.lock();
+        defer d.session_lock.unlock();
+
+        var slot: ?*Session = null;
+        for (&d.session_table) |*x| {
+            if (!x.live) {
+                slot = x;
+                break;
+            }
+        }
+        if (slot == null) for (&d.session_table) |*x| {
+            if (x.ended) {
+                slot = x;
+                break;
+            }
+        };
+        const x = slot orelse return;
+
+        x.* = .{ .live = true, .id = id, .root_pid = hello.pid, .started_ms = nowMs(d.io) };
+        x.policy_len = @min(policy.len, max_policy_name);
+        @memcpy(x.policy_buf[0..x.policy_len], policy[0..x.policy_len]);
+        x.cwd_len = @min(hello.cwd.len, max_cwd);
+        @memcpy(x.cwd_buf[0..x.cwd_len], hello.cwd[0..x.cwd_len]);
+        x.argv_len = @min(argv_json.len, max_argv_json);
+        @memcpy(x.argv_buf[0..x.argv_len], argv_json[0..x.argv_len]);
+    }
+
+    fn closeSession(d: *Daemon, id: u64, exit_code: ?i32) void {
+        d.session_lock.lock();
+        defer d.session_lock.unlock();
+        for (&d.session_table) |*x| {
+            if (!x.live or x.id != id) continue;
+            x.ended = true;
+            x.ended_ms = nowMs(d.io);
+            if (exit_code) |code| {
+                x.exit_known = true;
+                x.exit_code = code;
+            }
+            return;
+        }
+    }
+
+    /// The session still running under this policy, if any. A policy in use
+    /// cannot be deleted: the run would keep going with nothing to name it.
+    fn policyInUse(d: *Daemon, name: []const u8) ?u64 {
+        d.session_lock.lock();
+        defer d.session_lock.unlock();
+        for (&d.session_table) |*x| {
+            if (x.live and !x.ended and std.mem.eql(u8, x.policy(), name)) return x.id;
+        }
+        return null;
+    }
+
+    /// Track a call about to freeze. False when all 16 slots are taken, which
+    /// protocol answers with a denial rather than a queue: with nowhere to
+    /// record the call there is no way to ask a human about it.
+    fn claim(d: *Daemon, session: u64, call_id: u64, req: SECCOMP.notif, w: Watch, view: CallView) bool {
+        d.halts_lock.lock();
+        defer d.halts_lock.unlock();
+        for (&d.halts) |*h| {
+            if (h.live) continue;
+            h.* = .{
+                .live = true,
+                .session = session,
+                .notif_id = call_id,
+                .kernel_id = req.id,
+                .pid = req.pid,
+                .nr = @intCast(req.data.nr),
+                .syscall = w.syscall,
+                .reason = w.reason,
+                .path_unread = view.unread(),
+            };
+            if (view.path()) |resolved| {
+                const n = @min(resolved.len, max_path_slot);
+                @memcpy(h.path_buf[0..n], resolved[0..n]);
+                h.path_len = n;
+                h.path_known = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Record a verdict. False when nothing is waiting under that id: someone
+    /// else resolved it, or it was never halted. protocol calls that a stale
+    /// click rather than an error.
+    fn decideHalt(d: *Daemon, session: u64, notif_id: u64, allow: bool, text: ?[]const u8) bool {
+        d.halts_lock.lock();
+        defer d.halts_lock.unlock();
+        for (&d.halts) |*h| {
+            if (!h.live or h.decided) continue;
+            if (h.session != session or h.notif_id != notif_id) continue;
+            h.allow = allow;
+            if (text) |t| {
+                const n = @min(t.len, max_note);
+                @memcpy(h.note_buf[0..n], t[0..n]);
+                h.note_len = n;
+            }
+            h.decided = true;
+            return true;
+        }
+        return false;
+    }
+
+    /// A copy of a call still frozen under this id, for a reader that must not
+    /// resolve it. notif_id is unique within a session, not across them.
+    fn snapshot(d: *Daemon, session: u64, notif_id: u64) ?Halt {
+        d.halts_lock.lock();
+        defer d.halts_lock.unlock();
+        for (&d.halts) |*h| {
+            if (!h.live or h.decided) continue;
+            if (h.session == session and h.notif_id == notif_id) return h.*;
+        }
+        return null;
+    }
+
+    fn pendingCount(d: *Daemon) usize {
+        d.halts_lock.lock();
+        defer d.halts_lock.unlock();
+        var n: usize = 0;
+        for (&d.halts) |*h| {
+            if (h.live and !h.decided) n += 1;
+        }
+        return n;
+    }
+
+    /// The target tree is gone, so its frozen calls went with it.
+    fn releaseSession(d: *Daemon, session: u64) void {
+        d.halts_lock.lock();
+        defer d.halts_lock.unlock();
+        for (&d.halts) |*h| {
+            if (h.live and h.session == session) h.* = .{};
+        }
+    }
 };
+
+// ---------------------------------------------------------------------------
+// Policy store
+//
+// The daemon is the source of truth: it validates, compiles, and persists, and
+// the UI renders whatever comes back. What goes to disk is the authored JSON.
+// The compiled filter never does, because syscall numbers belong to the kernel
+// that is running and not to the one that stored the file, so every policy is
+// recompiled on load.
+
+const max_policies = 64;
+const max_policy_bytes = 64 * 1024;
+
+const Stored = struct {
+    live: bool = false,
+    /// Reserved but not yet written. A name is claimed before the file is
+    /// written so a second save of it conflicts, and the entry only becomes
+    /// readable once what is on disk matches what the API would report.
+    ready: bool = false,
+    name_buf: [max_policy_name]u8 = @splat(0),
+    name_len: usize = 0,
+    /// Exactly what was authored, and exactly what is on disk.
+    text: []const u8 = &.{},
+    /// Null when the policy is stored but does not compile against this
+    /// kernel, which is a policy that loads and cannot run.
+    prog: ?Program = null,
+    /// Why not. Heap-allocated: Faults is 8KB and almost no policy needs one.
+    faults: ?*Faults = null,
+
+    fn name(p: *const Stored) []const u8 {
+        return p.name_buf[0..p.name_len];
+    }
+
+    fn setName(p: *Stored, text: []const u8) void {
+        const n = @min(text.len, max_policy_name);
+        @memcpy(p.name_buf[0..n], text[0..n]);
+        p.name_len = n;
+    }
+};
+
+const Store = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    lock: SpinLock = .{},
+    items: [max_policies]Stored = @splat(.{}),
+    /// ~/.warden/policies, or empty when there is no HOME to put it under, in
+    /// which case policies live for as long as the daemon does.
+    dir_buf: [std.fs.max_path_bytes]u8 = @splat(0),
+    dir_len: usize = 0,
+
+    fn dir(s: *const Store) ?[]const u8 {
+        return if (s.dir_len == 0) null else s.dir_buf[0..s.dir_len];
+    }
+
+    /// Caller holds the lock.
+    fn lookup(s: *Store, name: []const u8) ?*Stored {
+        for (&s.items) |*p| {
+            if (p.live and std.mem.eql(u8, p.name(), name)) return p;
+        }
+        return null;
+    }
+
+    /// Claim a name. Null when it is taken or the store is full; the caller
+    /// fills the entry in and marks it ready once the file is written.
+    fn reserve(s: *Store, name: []const u8) ?*Stored {
+        s.lock.lock();
+        defer s.lock.unlock();
+        if (s.lookup(name) != null) return null;
+        for (&s.items) |*p| {
+            if (p.live) continue;
+            p.* = .{ .live = true };
+            p.setName(name);
+            return p;
+        }
+        return null;
+    }
+
+    fn release(s: *Store, p: *Stored) void {
+        s.lock.lock();
+        defer s.lock.unlock();
+        if (p.prog) |prog| prog.deinit();
+        if (p.faults) |f| s.gpa.destroy(f);
+        if (p.text.len != 0) s.gpa.free(p.text);
+        p.* = .{};
+    }
+
+    fn fileName(s: *const Store, buf: []u8, name: []const u8) ?[]const u8 {
+        const d = s.dir() orelse return null;
+        return std.fmt.bufPrint(buf, "{s}/{s}.json", .{ d, name }) catch null;
+    }
+
+    fn writeText(s: *Store, name: []const u8, text: []const u8) bool {
+        const d = s.dir() orelse return true; // memory-only store, nothing to write
+        var dh = std.Io.Dir.cwd().openDir(s.io, d, .{}) catch return false;
+        defer dh.close(s.io);
+        var buf: [max_policy_name + 8]u8 = undefined;
+        const file = std.fmt.bufPrint(&buf, "{s}.json", .{name}) catch return false;
+        dh.writeFile(s.io, .{ .sub_path = file, .data = text }) catch return false;
+        return true;
+    }
+
+    fn removeText(s: *Store, name: []const u8) void {
+        const d = s.dir() orelse return;
+        var dh = std.Io.Dir.cwd().openDir(s.io, d, .{}) catch return;
+        defer dh.close(s.io);
+        var buf: [max_policy_name + 8]u8 = undefined;
+        const file = std.fmt.bufPrint(&buf, "{s}.json", .{name}) catch return;
+        dh.deleteFile(s.io, file) catch {};
+    }
+
+    /// Recompile everything on disk. A policy that no longer compiles here
+    /// loads anyway, marked, because refusing to start over one stored file
+    /// would take the whole daemon down with it.
+    fn loadAll(s: *Store) void {
+        const d = s.dir() orelse return;
+        var dh = std.Io.Dir.cwd().openDir(s.io, d, .{ .iterate = true }) catch return;
+        defer dh.close(s.io);
+
+        var it = dh.iterate();
+        while (it.next(s.io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const name = entry.name[0 .. entry.name.len - ".json".len];
+
+            var probe: Faults = .{};
+            validateName(name, &probe);
+            if (probe.len != 0) {
+                std.debug.print("[store] skipping \"{s}\": {s}\n", .{ name, probe.message(0) });
+                continue;
+            }
+
+            const text = dh.readFileAlloc(s.io, entry.name, s.gpa, .limited(max_policy_bytes)) catch {
+                std.debug.print("[store] could not read \"{s}\"\n", .{name});
+                continue;
+            };
+
+            const slot = s.reserve(name) orelse {
+                s.gpa.free(text);
+                continue;
+            };
+            slot.text = text;
+            var outcome: Outcome = .{};
+            if (compileText(s.gpa, text, name, &outcome)) |prog| {
+                slot.prog = prog;
+            } else |_| {
+                slot.faults = outcome.faults;
+                std.debug.print(
+                    "[store] \"{s}\" does not compile on this kernel; stored, unusable\n",
+                    .{name},
+                );
+            }
+            slot.ready = true;
+        }
+    }
+};
+
+/// What compiling one authored policy produced, whether or not it worked: the
+/// name it is addressed by, whether it asked to be stored, and on failure the
+/// faults the API answers with. The name is filled as soon as it is known, so
+/// a refusal can still say which policy it was about.
+const Outcome = struct {
+    faults: ?*Faults = null,
+    name_buf: [max_policy_name]u8 = @splat(0),
+    name_len: usize = 0,
+    dry_run: bool = false,
+
+    fn name(o: *const Outcome) []const u8 {
+        return o.name_buf[0..o.name_len];
+    }
+
+    fn setName(o: *Outcome, text: []const u8) void {
+        o.name_len = @min(text.len, max_policy_name);
+        @memcpy(o.name_buf[0..o.name_len], text[0..o.name_len]);
+    }
+};
+
+/// Parse and compile one authored policy. On failure `out.faults` holds every
+/// problem found, which is what the API answers with.
+fn compileText(
+    gpa: std.mem.Allocator,
+    text: []const u8,
+    name: ?[]const u8,
+    out: *Outcome,
+) !Program {
+    // No errdefer: every failure path below hands this to `out`, which is what
+    // the caller renders and then frees. Freeing it here as well is a dangling
+    // pointer at exactly the moment there is something to report.
+    const faults = try gpa.create(Faults);
+    faults.* = .{};
+
+    if (name) |n| out.setName(n);
+
+    var site: ParseSite = .{};
+    var parsed = parsePolicy(gpa, text, &site) catch |e| {
+        // A document that does not parse has no field to blame, so the path is
+        // empty and the UI reports it against the policy as a whole.
+        faults.add(.{ .field = "" }, "{s} at line {d}, column {d}", .{
+            @errorName(e), site.line, site.column,
+        });
+        out.faults = faults;
+        return error.InvalidPolicy;
+    };
+    defer parsed.deinit();
+    out.dry_run = parsed.value.dry_run;
+    if (name == null) {
+        if (parsed.value.name) |given| out.setName(given);
+    }
+
+    // PUT carries the name in the path, so the body may leave it out; a body
+    // that names something else is refused rather than quietly renamed.
+    var policy = parsed.value;
+    if (name) |want| {
+        if (policy.name) |given| {
+            if (!std.mem.eql(u8, given, want)) {
+                faults.add(.{ .field = "name" }, "body says \"{s}\" but the address is \"{s}\"", .{ given, want });
+                out.faults = faults;
+                return error.InvalidPolicy;
+            }
+        }
+        policy.name = want;
+    } else if (policy.name == null) {
+        faults.add(.{ .field = "name" }, "required", .{});
+        out.faults = faults;
+        return error.InvalidPolicy;
+    }
+
+    const prog = compile(gpa, policy, faults) catch |e| {
+        if (faults.len == 0) faults.add(.{ .field = "" }, "{s}", .{@errorName(e)});
+        out.faults = faults;
+        return e;
+    };
+    gpa.destroy(faults);
+    return prog;
+}
 
 fn nowMs(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toMilliseconds();
@@ -999,11 +1629,14 @@ fn pathOf(target: []const u8) []const u8 {
 }
 
 fn streamEvents(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
-    // ?after=N resumes; without it the client gets whatever the ring still holds.
-    var seq: u64 = if (queryValue(req.path, "after")) |v|
+    // ?after=N resumes from a position in the ring. Without it the client is
+    // new, and what it needs is not history but the calls still frozen: those
+    // are replayed below and the stream then starts at the live edge.
+    const resuming = queryValue(req.path, "after");
+    var seq: u64 = if (resuming) |v|
         (std.fmt.parseInt(u64, v, 10) catch 0)
     else
-        0;
+        d.feed.count();
 
     try res.status(.ok);
     try res.header("Content-Type", "text/event-stream");
@@ -1014,6 +1647,28 @@ fn streamEvents(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
 
     var payload: [max_event]u8 = undefined;
     var frame: [max_event + 64]u8 = undefined;
+
+    // Replay every halt still waiting on a human, as a fresh halt event. This
+    // is idempotent: notif_id dedups, so a client reconciles its pending set
+    // against it. Resolved calls are deliberately absent, because a decision
+    // already made is history and belongs in the session log, not here.
+    if (resuming == null) {
+        var i: usize = 0;
+        while (i < max_pending) : (i += 1) {
+            const snap: ?Halt = blk: {
+                d.halts_lock.lock();
+                defer d.halts_lock.unlock();
+                const h = &d.halts[i];
+                break :blk if (h.live and !h.decided) h.* else null;
+            };
+            const h = snap orelse continue;
+            const json = formatEvent(d.io, &payload, h.event("halt"));
+            const text = std.fmt.bufPrint(&frame, "data: {s}\n\n", .{json}) catch continue;
+            try res.writeChunk(text);
+        }
+        try res.writer.flush();
+    }
+
     var idle: usize = 0;
     while (true) {
         const total = d.feed.count();
@@ -1039,8 +1694,323 @@ fn streamEvents(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
     }
 }
 
+/// protocol caps request bodies at 1KB. Nothing the UI posts is close, and a
+/// body this small can be read into a stack buffer with no allocation.
+const max_body = 1024;
+
+fn readBody(req: *htz.Request, buf: []u8) ?[]const u8 {
+    const raw = req.header("content-length") orelse return null;
+    const n = std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t"), 10) catch return null;
+    if (n > buf.len) return null;
+    req.body.readSliceAll(buf[0..n]) catch return null;
+    return buf[0..n];
+}
+
+/// The UI is served from vite in development and reaches the daemon
+/// cross-origin. Served from here it is same-origin and these are inert, which
+/// is why sending them always costs nothing.
+fn cors(res: *htz.Response) !void {
+    try res.header("Access-Control-Allow-Origin", "*");
+    try res.header("Access-Control-Allow-Headers", "content-type");
+    try res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+}
+
+fn replyJson(res: *htz.Response, code: htz.Status, body: []const u8) !void {
+    try res.status(code);
+    try res.contentType(.JSON);
+    try cors(res);
+    try res.body(body);
+}
+
+fn writeSession(w: *std.Io.Writer, x: *const Session) !void {
+    try w.print("{{\"session\":{d},\"root_pid\":{d},\"started_ms\":{d},\"policy\":", .{
+        x.id, x.root_pid, x.started_ms,
+    });
+    try writeJsonString(w, x.policy());
+    try w.writeAll(",\"cwd\":");
+    try writeJsonString(w, x.cwd_buf[0..x.cwd_len]);
+    // Rendered as an array at attach, so it goes back out as written.
+    try w.writeAll(",\"argv\":");
+    try w.writeAll(if (x.argv_len == 0) "[]" else x.argv_buf[0..x.argv_len]);
+    try w.writeAll(",\"ended_ms\":");
+    if (x.ended) try w.print("{d}", .{x.ended_ms}) else try w.writeAll("null");
+    try w.writeAll(",\"exit\":");
+    if (x.exit_known) try w.print("{d}", .{x.exit_code}) else try w.writeAll("null");
+    try w.writeByte('}');
+}
+
+/// Both bodies name a frozen call and nothing else.
+const CallRef = struct { session: u64, notif_id: u64 };
+
+const DecisionBody = struct {
+    session: u64,
+    notif_id: u64,
+    action: enum { allow, deny },
+    reason: ?[]const u8 = null,
+};
+
+fn writeFault(w: *std.Io.Writer, f: *const Faults, i: usize) !void {
+    try w.writeAll("{\"path\":");
+    try writeJsonString(w, f.path(i));
+    try w.writeAll(",\"message\":");
+    try writeJsonString(w, f.message(i));
+    try w.writeByte('}');
+}
+
+fn writeErrors(w: *std.Io.Writer, name: []const u8, f: *const Faults) !void {
+    try w.writeAll("{\"name\":");
+    try writeJsonString(w, name);
+    try w.writeAll(",\"status\":\"error\",\"errors\":[");
+    for (0..f.len) |i| {
+        if (i != 0) try w.writeByte(',');
+        try writeFault(w, f, i);
+    }
+    try w.writeAll("]}");
+}
+
+/// One row of the list: what a policy watches, or why it will not run.
+fn writeSummary(w: *std.Io.Writer, p: *const Stored) !void {
+    if (p.prog) |prog| {
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, p.name());
+        try w.writeAll(",\"status\":\"ok\",\"watched_syscalls\":[");
+        for (prog.watches, 0..) |watch, i| {
+            if (i != 0) try w.writeByte(',');
+            try writeJsonString(w, watch.syscall);
+        }
+        try w.writeAll("]}");
+    } else if (p.faults) |f| {
+        try writeErrors(w, p.name(), f);
+    } else {
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, p.name());
+        try w.writeAll(",\"status\":\"error\",\"errors\":[]}");
+    }
+}
+
+/// The success body, built before anything is stored: it only describes the
+/// compile, and after the commit the program belongs to the store.
+fn writeCompiled(w: *std.Io.Writer, gpa: std.mem.Allocator, name: []const u8, prog: Program) !void {
+    try w.writeAll("{\"name\":");
+    try writeJsonString(w, name);
+    try w.writeAll(",\"status\":\"ok\",\"watched_syscalls\":[");
+    for (prog.watches, 0..) |watch, i| {
+        if (i != 0) try w.writeByte(',');
+        try writeJsonString(w, watch.syscall);
+    }
+    try w.writeAll("],\"filter_instructions\":");
+    // Assembling here is also the last check that the watchlist fits a filter
+    // at all, which compile() has no reason to know about.
+    if (assemble(gpa, prog)) |filter| {
+        defer gpa.free(filter);
+        try w.print("{d}", .{filter.len});
+    } else |_| {
+        try w.writeAll("null");
+    }
+    try w.writeByte('}');
+}
+
+fn readBodyAlloc(gpa: std.mem.Allocator, req: *htz.Request, limit: usize) ?[]u8 {
+    const raw = req.header("content-length") orelse return null;
+    const n = std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t"), 10) catch return null;
+    if (n == 0 or n > limit) return null;
+    const buf = gpa.alloc(u8, n) catch return null;
+    req.body.readSliceAll(buf) catch {
+        gpa.free(buf);
+        return null;
+    };
+    return buf;
+}
+
+/// POST /api/policies, and PUT /api/policies/<name>. Compile, write the file,
+/// commit in memory, then answer: on-disk is never behind what the API reports.
+fn savePolicy(d: *Daemon, req: *htz.Request, res: *htz.Response, addressed: ?[]const u8, out: []u8) !void {
+    const body = readBodyAlloc(d.gpa, req, max_policy_bytes) orelse return res.fail(.bad_request);
+    var keep_body = false;
+    defer if (!keep_body) d.gpa.free(body);
+
+    var outcome: Outcome = .{};
+    const prog = compileText(d.gpa, body, addressed, &outcome) catch {
+        defer if (outcome.faults) |f| d.gpa.destroy(f);
+        var w = std.Io.Writer.fixed(out);
+        writeErrors(&w, outcome.name(), outcome.faults orelse return res.fail(.internal_error)) catch
+            return res.fail(.internal_error);
+        return replyJson(res, .bad_request, w.buffered());
+    };
+    var keep_prog = false;
+    defer if (!keep_prog) prog.deinit();
+
+    var w = std.Io.Writer.fixed(out);
+    writeCompiled(&w, d.gpa, outcome.name(), prog) catch return res.fail(.internal_error);
+    const ok_body = w.buffered();
+
+    // dry_run stores nothing, on either verb. A conflict is about storing, so
+    // an existing name is not one here; an editor asking "does this compile"
+    // must be able to ask about the policy it already has.
+    if (outcome.dry_run) {
+        if (addressed) |n| {
+            d.store.lock.lock();
+            const known = d.store.lookup(n) != null;
+            d.store.lock.unlock();
+            if (!known) return res.fail(.not_found);
+        }
+        return replyJson(res, .ok, ok_body);
+    }
+
+    if (addressed) |n| {
+        {
+            d.store.lock.lock();
+            defer d.store.lock.unlock();
+            if (d.store.lookup(n) == null) return res.fail(.not_found);
+        }
+        if (!d.store.writeText(n, body)) return res.fail(.internal_error);
+
+        var old_text: []const u8 = &.{};
+        var old_prog: ?Program = null;
+        var old_faults: ?*Faults = null;
+        {
+            d.store.lock.lock();
+            defer d.store.lock.unlock();
+            const p = d.store.lookup(n) orelse return res.fail(.not_found);
+            old_text = p.text;
+            old_prog = p.prog;
+            old_faults = p.faults;
+            p.text = body;
+            p.prog = prog;
+            p.faults = null;
+            p.ready = true;
+        }
+        keep_body = true;
+        keep_prog = true;
+        if (old_text.len != 0) d.gpa.free(old_text);
+        if (old_prog) |op| op.deinit();
+        if (old_faults) |f| d.gpa.destroy(f);
+        return replyJson(res, .ok, ok_body);
+    }
+
+    // An existing name is a conflict, not an overwrite: editing is PUT.
+    const slot = d.store.reserve(outcome.name()) orelse {
+        var cw = std.Io.Writer.fixed(out);
+        cw.writeAll("{\"status\":\"error\",\"errors\":[{\"path\":\"name\",\"message\":\"policy \'") catch
+            return res.fail(.internal_error);
+        cw.writeAll(outcome.name()) catch return res.fail(.internal_error);
+        cw.writeAll("\' already exists\"}]}") catch return res.fail(.internal_error);
+        return replyJson(res, .conflict, cw.buffered());
+    };
+    if (!d.store.writeText(outcome.name(), body)) {
+        d.store.release(slot);
+        return res.fail(.internal_error);
+    }
+    {
+        d.store.lock.lock();
+        defer d.store.lock.unlock();
+        slot.text = body;
+        slot.prog = prog;
+        slot.ready = true;
+    }
+    keep_body = true;
+    keep_prog = true;
+    return replyJson(res, .ok, ok_body);
+}
+
+const policy_api = "/api/policies";
+
+fn policyApi(d: *Daemon, req: *htz.Request, res: *htz.Response, path: []const u8) !void {
+    const rest = path[policy_api.len..];
+    const named = rest.len > 1 and rest[0] == '/';
+    var out: [32 * 1024]u8 = undefined;
+
+    if (!named) {
+        if (req.method == .POST) return savePolicy(d, req, res, null, &out);
+        if (req.method != .GET) return res.fail(.method_not_allowed);
+
+        var w = std.Io.Writer.fixed(&out);
+        w.writeByte('[') catch return res.fail(.internal_error);
+        {
+            d.store.lock.lock();
+            defer d.store.lock.unlock();
+            var n: usize = 0;
+            for (&d.store.items) |*p| {
+                if (!p.live or !p.ready) continue;
+                if (n != 0) w.writeByte(',') catch break;
+                writeSummary(&w, p) catch break;
+                n += 1;
+            }
+        }
+        w.writeByte(']') catch return res.fail(.internal_error);
+        return replyJson(res, .ok, w.buffered());
+    }
+
+    // A name that could never have been stored cannot address anything, and
+    // this is also what keeps a path segment from reaching the filesystem.
+    const name = rest[1..];
+    var probe: Faults = .{};
+    validateName(name, &probe);
+    if (probe.len != 0) return res.fail(.not_found);
+
+    switch (req.method) {
+        // The authored JSON, verbatim, for repopulating the editor.
+        .GET => {
+            const copy: ?[]u8 = blk: {
+                d.store.lock.lock();
+                defer d.store.lock.unlock();
+                const p = d.store.lookup(name) orelse break :blk null;
+                if (!p.ready) break :blk null;
+                break :blk d.gpa.dupe(u8, p.text) catch break :blk null;
+            };
+            const text = copy orelse return res.fail(.not_found);
+            defer d.gpa.free(text);
+            return replyJson(res, .ok, text);
+        },
+        .PUT => return savePolicy(d, req, res, name, &out),
+        .DELETE => {
+            // A run in flight is named by its policy, and its filter is what
+            // this file compiled to. Removing it under the run would leave the
+            // session referring to something that is not there.
+            if (d.policyInUse(name)) |session| {
+                var w = std.Io.Writer.fixed(&out);
+                w.print(
+                    "{{\"status\":\"error\",\"errors\":[{{\"path\":\"name\",\"message\":\"session {d} is running under this policy\"}}]}}",
+                    .{session},
+                ) catch return res.fail(.internal_error);
+                return replyJson(res, .conflict, w.buffered());
+            }
+            var old_text: []const u8 = &.{};
+            var old_prog: ?Program = null;
+            var old_faults: ?*Faults = null;
+            {
+                d.store.lock.lock();
+                defer d.store.lock.unlock();
+                const p = d.store.lookup(name) orelse return res.fail(.not_found);
+                old_text = p.text;
+                old_prog = p.prog;
+                old_faults = p.faults;
+                p.* = .{};
+            }
+            if (old_text.len != 0) d.gpa.free(old_text);
+            if (old_prog) |op| op.deinit();
+            if (old_faults) |f| d.gpa.destroy(f);
+            d.store.removeText(name);
+            return replyJson(res, .ok, "{\"deleted\":true}");
+        },
+        else => return res.fail(.method_not_allowed),
+    }
+}
+
 fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
     const path = pathOf(req.path);
+
+    // Preflight. The browser asks about a path before a POST carrying a JSON
+    // content-type, and it asks before knowing whether the route exists, so
+    // this answers ahead of the routing below.
+    if (req.method == .OPTIONS) {
+        try res.status(.ok);
+        try cors(res);
+        try res.header("Access-Control-Max-Age", "600");
+        return res.body("");
+    }
+
+    if (std.mem.startsWith(u8, path, policy_api)) return policyApi(d, req, res, path);
 
     if (std.mem.eql(u8, path, "/events")) {
         if (req.method != .GET) return res.fail(.method_not_allowed);
@@ -1049,13 +2019,101 @@ fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
 
     if (std.mem.eql(u8, path, "/health")) {
         var buf: [128]u8 = undefined;
-        const body = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"sessions\":{d},\"events\":{d}}}", .{
-            d.sessions.load(.monotonic), d.feed.count(),
+        const body = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"sessions\":{d},\"pending\":{d}}}", .{
+            d.sessions.load(.monotonic), d.pendingCount(),
         }) catch return res.fail(.internal_error);
-        try res.status(.ok);
-        try res.contentType(.JSON);
-        try res.header("Access-Control-Allow-Origin", "*");
-        return res.body(body);
+        return replyJson(res, .ok, body);
+    }
+
+    // Calls frozen right now. Redundant with the connect-time replay on
+    // /events, and kept because a client reconnecting has no other way to know
+    // when the replay is complete.
+    if (std.mem.eql(u8, path, "/pending")) {
+        if (req.method != .GET) return res.fail(.method_not_allowed);
+        var buf: [32 + max_pending * 64]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.writeAll("{\"pending\":[") catch return res.fail(.internal_error);
+        {
+            d.halts_lock.lock();
+            defer d.halts_lock.unlock();
+            var n: usize = 0;
+            for (&d.halts) |*h| {
+                if (!h.live or h.decided) continue;
+                w.print("{s}{{\"session\":{d},\"notif_id\":{d}}}", .{
+                    if (n == 0) "" else ",", h.session, h.notif_id,
+                }) catch break;
+                n += 1;
+            }
+        }
+        w.writeAll("]}") catch return res.fail(.internal_error);
+        return replyJson(res, .ok, w.buffered());
+    }
+
+    // What a session is, which the event stream cannot say: the policy
+    // governing it, what was run, and how it ended. The stream stays a stream
+    // of calls; a tab reads this once when it first sees a session id.
+    if (std.mem.eql(u8, path, "/sessions")) {
+        if (req.method != .GET) return res.fail(.method_not_allowed);
+        var buf: [max_sessions * (max_argv_json + max_cwd + 256)]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.writeAll("{\"sessions\":[") catch return res.fail(.internal_error);
+        {
+            d.session_lock.lock();
+            defer d.session_lock.unlock();
+            var n: usize = 0;
+            for (&d.session_table) |*x| {
+                if (!x.live) continue;
+                if (n != 0) w.writeByte(',') catch break;
+                writeSession(&w, x) catch break;
+                n += 1;
+            }
+        }
+        w.writeAll("]}") catch return res.fail(.internal_error);
+        return replyJson(res, .ok, w.buffered());
+    }
+
+    if (std.mem.eql(u8, path, "/decision")) {
+        if (req.method != .POST) return res.fail(.method_not_allowed);
+        var buf: [max_body]u8 = undefined;
+        const body = readBody(req, &buf) orelse return res.fail(.bad_request);
+        var parsed = std.json.parseFromSlice(DecisionBody, d.gpa, body, .{}) catch
+            return res.fail(.bad_request);
+        defer parsed.deinit();
+
+        const v = parsed.value;
+        const applied = d.decideHalt(v.session, v.notif_id, v.action == .allow, v.reason);
+        // Not an error: someone else resolved it, or it was never halted. The
+        // UI answers a false by re-reading /pending.
+        return replyJson(
+            res,
+            if (applied) .ok else .not_found,
+            if (applied) "{\"applied\":true}" else "{\"applied\":false}",
+        );
+    }
+
+    // Explicit operator action, never automatic: nothing about the call leaves
+    // for the AI endpoint until this is asked for. It does not resolve the
+    // halt, which stays frozen and still needs a /decision.
+    if (std.mem.eql(u8, path, "/analyze")) {
+        if (req.method != .POST) return res.fail(.method_not_allowed);
+        var buf: [max_body]u8 = undefined;
+        const body = readBody(req, &buf) orelse return res.fail(.bad_request);
+        var parsed = std.json.parseFromSlice(CallRef, d.gpa, body, .{}) catch
+            return res.fail(.bad_request);
+        defer parsed.deinit();
+
+        const snap = d.snapshot(parsed.value.session, parsed.value.notif_id) orelse
+            return replyJson(res, .not_found, "{\"requested\":false}");
+
+        // The outbound request is not wired yet. Advice still arrives the way
+        // protocol says it does, as an event on the stream carrying ai_reason,
+        // and it says the one true thing available: nothing was asked.
+        var e = snap.event("advice");
+        e.ai_reason = "no AI endpoint configured (WARDEN_AI_ENDPOINT); nothing was sent";
+        var ebuf: [max_event]u8 = undefined;
+        d.feed.publish(formatEvent(d.io, &ebuf, e));
+
+        return replyJson(res, .ok, "{\"requested\":true}");
     }
 
     // The UI is one file: vite inlines every asset, the build embeds the
@@ -1101,6 +2159,26 @@ fn openTargetMem(pid: u32) ?i32 {
     return @intCast(@as(isize, @bitCast(rc)));
 }
 
+/// Where a relative path starts from, as the kernel will resolve it: the
+/// directory a dirfd names, or the process's working directory. Both are
+/// symlinks in /proc, readable for the same reason the target's memory is —
+/// the daemon is an ancestor of every process it governs.
+fn baseDir(pid: u32, dirfd: ?u64, buf: []u8) ?[]const u8 {
+    var name: [64]u8 = undefined;
+    const link = if (dirfd) |fd|
+        std.fmt.bufPrintZ(&name, "/proc/{d}/fd/{d}", .{ pid, @as(i64, @bitCast(fd)) }) catch return null
+    else
+        std.fmt.bufPrintZ(&name, "/proc/{d}/cwd", .{pid}) catch return null;
+
+    const rc = linux.readlinkat(linux.AT.FDCWD, link.ptr, buf.ptr, buf.len);
+    if (failed(rc)) return null;
+    const n: usize = rc;
+    // readlink does not terminate, and a full buffer means it was truncated
+    // into something that is not the directory the kernel will use.
+    if (n == 0 or n == buf.len) return null;
+    return buf[0..n];
+}
+
 /// Read a NUL-terminated string at `addr`. Reads stop at a page boundary so a
 /// string near the end of a mapping does not fail because the next page is
 /// unmapped.
@@ -1126,6 +2204,35 @@ fn readCStringAt(fd: i32, addr: u64, buf: []u8) ?[]const u8 {
 /// Fill in the path arguments this entry's rules actually reference. Arguments
 /// nothing asks about are not read: every read is a syscall against a frozen
 /// process, and reading memory nobody will look at is pure cost.
+fn copyInto(dest: []u8, text: []const u8) ?[]const u8 {
+    if (text.len > dest.len) return null;
+    @memcpy(dest[0..text.len], text);
+    return dest[0..text.len];
+}
+
+/// A relative path joined to the directory the kernel will resolve it against.
+/// Null when that directory cannot be read, which leaves the path unresolved
+/// and so halts the call: a path rule must never pass on a guess.
+fn absolutize(pid: u32, dir: ?u3, args: [6]u64, rel: []const u8, dest: []u8) ?[]const u8 {
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    // AT_FDCWD in the dirfd slot means the working directory, which is also
+    // where every call with no dirfd at all starts from.
+    const dirfd: ?u64 = if (dir) |d| (if (args[d] == AT_FDCWD) null else args[d]) else null;
+    const base = baseDir(pid, dirfd, &base_buf) orelse return null;
+
+    var joined: [std.fs.max_path_bytes]u8 = undefined;
+    var w = std.Io.Writer.fixed(&joined);
+    w.writeAll(base) catch return null;
+    if (base.len == 0 or base[base.len - 1] != '/') w.writeByte('/') catch return null;
+    w.writeAll(rel) catch return null;
+
+    // Normalised on the way in, so the operator is shown the path the kernel
+    // will act on rather than the join that produced it. Matching normalises
+    // anyway, so this changes what is displayed, not what holds.
+    var flat: [std.fs.max_path_bytes]u8 = undefined;
+    return copyInto(dest, normalizePath(&flat, w.buffered()));
+}
+
 fn resolveView(nfd: i32, req: SECCOMP.notif, w: Watch, scratch: []u8) CallView {
     var view = CallView{ .args = argsOf(req.data) };
 
@@ -1137,19 +2244,41 @@ fn resolveView(nfd: i32, req: SECCOMP.notif, w: Watch, scratch: []u8) CallView {
             any = true;
         }
     };
+    view.wanted = wanted;
+
+    // Resolve the display slot as well, so a bare entry still says what the
+    // call was about. It is read like any other path and judged like none.
+    var read = wanted;
+    if (w.shows) |i| {
+        view.shown = i;
+        read[i] = true;
+        any = true;
+    }
     if (!any) return view;
 
     const memfd = openTargetMem(req.pid) orelse return view;
     defer _ = linux.close(memfd);
 
     var used: usize = 0;
-    for (wanted, 0..) |need, i| {
+    for (read, 0..) |need, i| {
         if (!need) continue;
         if (used >= scratch.len) break;
+
+        var raw: [std.fs.max_path_bytes]u8 = undefined;
+        const got = readCStringAt(memfd, view.args[i], &raw) orelse continue;
+
+        // A relative path judged as written matches no rule about where it
+        // points, so it would halt every time — and the operator would be
+        // shown "postinstall.sh" and asked where that is. The kernel resolves
+        // it against a directory, and so does this.
         const room = @min(scratch.len - used, std.fs.max_path_bytes);
-        const got = readCStringAt(memfd, view.args[i], scratch[used..][0..room]) orelse continue;
-        view.paths[i] = got;
-        used += got.len;
+        const full = if (got.len != 0 and got[0] == '/')
+            copyInto(scratch[used..][0..room], got) orelse continue
+        else
+            absolutize(req.pid, w.dir, view.args, got, scratch[used..][0..room]) orelse continue;
+
+        view.paths[i] = full;
+        used += full.len;
     }
 
     // Everything above is only trustworthy if the notification is still the
@@ -1303,10 +2432,88 @@ fn recvFd(sock: i32) i32 {
     return fd;
 }
 
-// Demo supervisor: policy decides continue or halt, a human decides a halt.
-fn supervise(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, deny: bool) !void {
+/// Answer the kernel for every call whose verdict has arrived. Only this
+/// thread may reply on this listener, so a decision recorded on an HTTP thread
+/// is applied here, on the next turn of the poll loop.
+fn sendVerdicts(d: *Daemon, session: u64, nfd: i32) void {
+    var ebuf: [max_event]u8 = undefined;
+    while (true) {
+        var snap: Halt = undefined;
+        var found = false;
+        {
+            d.halts_lock.lock();
+            defer d.halts_lock.unlock();
+            for (&d.halts) |*h| {
+                if (!h.live or !h.decided or h.session != session) continue;
+                snap = h.*;
+                h.* = .{}; // free it here: only a supervisor claims a slot
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+
+        var resp = std.mem.zeroes(SECCOMP.notif_resp);
+        resp.id = snap.kernel_id;
+        if (snap.allow) {
+            resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
+        } else {
+            resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
+        }
+        if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
+            std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
+
+        var e = snap.event(if (snap.allow) "allow" else "deny");
+        e.human_reason = snap.note();
+        d.feed.publish(formatEvent(d.io, &ebuf, e));
+    }
+}
+
+/// Answer one notification without freezing: the call continues, or it is
+/// refused outright because there was nowhere to park it.
+fn replyNow(d: *Daemon, nfd: i32, kernel_id: u64, e: EventInput, allow: bool) void {
+    var resp = std.mem.zeroes(SECCOMP.notif_resp);
+    // The kernel's id, not the event's: what the UI is shown never reaches an
+    // ioctl, and what an ioctl needs is never shown.
+    resp.id = kernel_id;
+    if (allow) {
+        resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
+    } else {
+        resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
+    }
+    if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
+        std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
+
+    var ebuf: [max_event]u8 = undefined;
+    d.feed.publish(formatEvent(d.io, &ebuf, e));
+}
+
+// The notify loop. Policy decides continue or halt; a halt is recorded and
+// left frozen, and the human answers it through the UI.
+fn supervise(
+    d: *Daemon,
+    session: u64,
+    nfd: i32,
+    ctl: i32,
+    prog: Program,
+    /// The target, when this daemon forked it. Zero for the probe, whose tree
+    /// belongs to a process that only closes the socket on its way out.
+    child: i32,
+    exit_code: *?i32,
+) !void {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    var seq: u64 = 0;
+    defer d.releaseSession(session);
+
+    // The listener can die before the launcher has finished speaking. When it
+    // does there is nothing left to supervise, but the session is not over
+    // until the control socket says how the target ended, so polling carries
+    // on with the listener dropped rather than returning here.
+    var listening = true;
+
+    // Names calls on the wire. Per-session and starting at one, because the
+    // kernel's own ids are random 64-bit values that a browser cannot hold.
+    var next_call: u64 = 1;
+
     while (true) {
         // Watch the control socket alongside the listener. Not every kernel
         // wakes a seccomp listener when the last task using the filter exits
@@ -1314,15 +2521,52 @@ fn supervise(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, deny: 
         // socket the launcher holds: when the target tree is gone it closes,
         // and that is the session ending.
         var pfd = [_]linux.pollfd{
-            .{ .fd = nfd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (listening) nfd else -1, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = ctl, .events = linux.POLL.IN, .revents = 0 },
         };
-        if (failed(linux.ppoll(&pfd, 2, null, null))) return;
+        // The timeout is what makes verdicts land: a decision arrives on an
+        // HTTP thread, and only this one may answer the kernel.
+        var tick: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+        if (failed(linux.ppoll(&pfd, 2, &tick, null))) return;
+
+        sendVerdicts(d, session, nfd);
+
+        // The target is this daemon's own child, so its exit status comes from
+        // wait4 rather than from anything on the wire. This is also what ends
+        // the session: the listener hangs up first (see `listening`), and a
+        // process that has stopped making calls is not the same as one that
+        // has finished.
+        if (child != 0) {
+            var status: u32 = 0;
+            const rc = linux.syscall4(.wait4, @bitCast(@as(isize, child)), @intFromPtr(&status), WNOHANG, 0);
+            if (!failed(rc) and rc != 0) {
+                exit_code.* = if (status & 0x7f != 0)
+                    // Killed by a signal. 128+n is what a shell reports, and an
+                    // operator reading the number knows that convention.
+                    128 + @as(i32, @intCast(status & 0x7f))
+                else
+                    @intCast((status >> 8) & 0xff);
+                return;
+            }
+        }
 
         // A closed peer shows up as HUP, or as readable with nothing to read.
         const dead = linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL;
-        if (pfd[1].revents & (dead | linux.POLL.IN) != 0) return;
-        if (pfd[0].revents & dead != 0) return;
+        if (pfd[1].revents & (linux.POLL.IN | dead) != 0) {
+            // The caller went away: it never writes after the handover, so
+            // anything readable here is the socket closing. With no one left to
+            // read the target's output or answer its halts, the run ends — and
+            // it is a tree, so the whole process group goes.
+            if (child == 0) return;
+            _ = linux.kill(-child, linux.SIG.KILL);
+            // Round again: wait4 above turns the kill into a reported status
+            // rather than a session that just stops.
+            continue;
+        }
+        if (pfd[0].revents & dead != 0) {
+            listening = false;
+            continue;
+        }
         if (pfd[0].revents & linux.POLL.IN == 0) continue;
 
         var req = std.mem.zeroes(SECCOMP.notif);
@@ -1330,55 +2574,185 @@ fn supervise(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, deny: 
 
         const watch = prog.find(@intCast(req.data.nr)) orelse continue;
         const view = resolveView(nfd, req, watch.*, &scratch);
-        const verdict = decide(watch.*, view);
-
-        var ebuf: [max_event]u8 = undefined;
+        const call_id = next_call;
+        next_call += 1;
         const base = EventInput{
             .session = session,
-            .seq = seq,
+            .notif_id = call_id,
             .pid = req.pid,
             .nr = @intCast(req.data.nr),
             .syscall = watch.syscall,
-            .verdict = @tagName(verdict),
-            .path = view.paths[1],
+            .verdict = "cont",
+            .path = view.path(),
+            .path_unread = view.unread(),
             .reason = watch.reason,
         };
-        d.feed.publish(formatEvent(d.io, &ebuf, base));
-        seq += 1;
 
-        std.debug.print("[supervisor] {s}({s}) pid={d} -> {s}\n", .{
-            watch.syscall,
-            view.paths[1] orelse "<unreadable>",
-            req.pid,
-            @tagName(verdict),
-        });
-
-        var resp = std.mem.zeroes(SECCOMP.notif_resp);
-        resp.id = req.id;
-        if (verdict == .halt) {
-            // Where the UI asks. The freeze costs the target nothing: the
-            // thread is in interruptible sleep until the verdict arrives, so
-            // the pause here stands in for however long a human takes.
-            sleepMs(d.io, 1500);
-
-            var resolved = base;
-            resolved.seq = seq;
-            if (deny) {
-                resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
-                resolved.verdict = "deny";
-            } else {
-                resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
-                resolved.verdict = "allow";
-            }
-            d.feed.publish(formatEvent(d.io, &ebuf, resolved));
-            seq += 1;
-            std.debug.print("[supervisor]   {s}\n", .{resolved.verdict});
-        } else {
-            resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
+        if (decide(watch.*, view) == .cont) {
+            replyNow(d, nfd, req.id, base, true);
+            continue;
         }
-        if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
-            std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
+
+        // Freeze it. With every slot taken there is nowhere to record the call
+        // and so no way to ask about it, and a call nobody judged must never
+        // be continued.
+        if (!d.claim(session, call_id, req, watch.*, view)) {
+            var refused = base;
+            refused.verdict = "deny";
+            refused.reason = "denied without review: 16 calls are already frozen";
+            replyNow(d, nfd, req.id, refused, false);
+            continue;
+        }
+
+        var frozen = base;
+        frozen.verdict = "halt";
+        var ebuf: [max_event]u8 = undefined;
+        d.feed.publish(formatEvent(d.io, &ebuf, frozen));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Attachment
+//
+// warden run connects to the daemon, is handed the filter compiled from the
+// named policy, installs it, and gives back the notify fd. What crosses is one
+// length-prefixed JSON frame each way, then the fd itself over SCM_RIGHTS.
+//
+// The launcher does not exec the target itself: something has to outlive the
+// exec holding the control socket, because that socket closing is how the
+// daemon learns the session is over (this kernel does not wake a seccomp
+// listener when its last user exits). So it forks, the child execs, and the
+// launcher waits and reports the exit status.
+
+// The HELLO carries the caller's whole environment, so this is sized for a
+// large one rather than for a short greeting.
+const control_frame_max = 64 * 1024;
+
+fn controlPath(environ: std.process.Environ, buf: []u8) []const u8 {
+    const dir = environ.getPosix("XDG_RUNTIME_DIR") orelse "/tmp";
+    return std.fmt.bufPrint(buf, "{s}/warden.sock", .{dir}) catch "/tmp/warden.sock";
+}
+
+fn unixAddr(path: []const u8) ?linux.sockaddr.un {
+    var addr = std.mem.zeroes(linux.sockaddr.un);
+    addr.family = linux.AF.UNIX;
+    if (path.len + 1 > addr.path.len) return null;
+    @memcpy(addr.path[0..path.len], path);
+    return addr;
+}
+
+fn openSocket() i32 {
+    // CLOEXEC so a target can never inherit the channel that governs it.
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (failed(rc)) return -1;
+    return @intCast(@as(isize, @bitCast(rc)));
+}
+
+fn listenControl(path: []const u8) i32 {
+    var addr = unixAddr(path) orelse return -1;
+    const fd = openSocket();
+    if (fd < 0) return -1;
+    // Nothing else owns this name, so a socket left by a daemon that did not
+    // exit cleanly is ours to clear; bind would fail against it otherwise.
+    _ = linux.unlink(@ptrCast(&addr.path));
+    if (failed(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) or
+        failed(linux.listen(fd, 16)))
+    {
+        _ = linux.close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+fn connectControl(path: []const u8) i32 {
+    var addr = unixAddr(path) orelse return -1;
+    const fd = openSocket();
+    if (fd < 0) return -1;
+    if (failed(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
+        _ = linux.close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+fn writeAllFd(fd: i32, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const rc = linux.write(fd, bytes.ptr + off, bytes.len - off);
+        if (failed(rc)) return false;
+        const n: usize = @bitCast(rc);
+        if (n == 0) return false;
+        off += n;
+    }
+    return true;
+}
+
+fn readAllFd(fd: i32, buf: []u8) bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = linux.read(fd, buf.ptr + off, buf.len - off);
+        if (failed(rc)) return false;
+        const n: usize = @bitCast(rc);
+        if (n == 0) return false; // peer closed
+        off += n;
+    }
+    return true;
+}
+
+fn writeFrame(fd: i32, body: []const u8) bool {
+    var head: [4]u8 = undefined;
+    std.mem.writeInt(u32, &head, @intCast(body.len), .little);
+    return writeAllFd(fd, &head) and writeAllFd(fd, body);
+}
+
+fn readFrame(fd: i32, buf: []u8) ?[]const u8 {
+    var head: [4]u8 = undefined;
+    if (!readAllFd(fd, &head)) return null;
+    const n = std.mem.readInt(u32, &head, .little);
+    if (n > buf.len) return null;
+    if (n == 0) return buf[0..0];
+    if (!readAllFd(fd, buf[0..n])) return null;
+    return buf[0..n];
+}
+
+/// What `warden run` asks the daemon to launch on its behalf. cwd and env
+/// travel explicitly because the daemon does the fork: a target must not
+/// inherit the daemon's working directory or the daemon's environment, and
+/// neither can be recovered from the caller afterwards (reading
+/// /proc/<pid>/environ needs the very ptrace permission this design exists to
+/// avoid needing).
+const Hello = struct {
+    policy: []const u8,
+    cwd: []const u8,
+    pid: u32,
+    argv: []const []const u8,
+    env: []const []const u8,
+};
+
+/// The daemon's last word before it closes the socket: how the target ended.
+const Farewell = struct { exit: i32 };
+
+/// Between installing the filter and exec'ing, the launcher must still call
+/// sendmsg (to hand the fd over) and close (so the target cannot inherit its
+/// own listener). Watching either freezes the launch on a notification nobody
+/// is reading yet, so it is refused at attach with the reason, rather than
+/// hanging the operator's command.
+/// Report from a forked child. std.debug.print takes a lock, and a child of a
+/// multithreaded process may have inherited that lock already held by a thread
+/// that does not exist here; a write is the only safe way to speak.
+/// wait4's "do not block". Not in std's linux bindings.
+const WNOHANG = 1;
+
+fn childSays(text: []const u8) void {
+    _ = linux.write(2, text.ptr, text.len);
+}
+
+fn handoverConflict(prog: Program) ?[]const u8 {
+    for ([_][]const u8{ "sendmsg", "close" }) |name| {
+        const nr = syscallNumber(name) orelse continue;
+        if (prog.find(nr) != null) return name;
+    }
+    return null;
 }
 
 // Install a filter & return listener file descriptor
@@ -1444,11 +2818,410 @@ fn workloadRoot(gpa: std.mem.Allocator, sock: i32) noreturn {
     std.process.exit(0);
 }
 
-pub fn main(init: std.process.Init) !void {
-    var args = try init.minimal.args.iterateAllocator(init.gpa);
-    _ = args.skip(); // Program name
-    const deny = if (args.next()) |a| std.mem.eql(u8, a, "deny") else false;
+/// Daemon side of an attach: hand over the filter, take the notify fd, and
+/// start governing. Runs on the accept thread; supervision gets its own.
+fn attach(d: *Daemon, conn: i32) void {
+    var frame: [control_frame_max]u8 = undefined;
+    const body = readFrame(conn, &frame) orelse {
+        _ = linux.close(conn);
+        return;
+    };
 
+    var parsed = std.json.parseFromSlice(Hello, d.gpa, body, .{}) catch {
+        _ = writeFrame(conn, "{\"error\":\"malformed HELLO\"}");
+        _ = linux.close(conn);
+        return;
+    };
+    defer parsed.deinit();
+    const hello = parsed.value;
+
+    // The policy is resolved against the in-memory set, which is already
+    // compiled for this kernel. The session gets its own program rather than a
+    // reference into the store, so an overwrite cannot reach a live run: its
+    // filter is fixed at exec, and this is that moment.
+    const text: ?[]u8 = blk: {
+        d.store.lock.lock();
+        defer d.store.lock.unlock();
+        const p = d.store.lookup(hello.policy) orelse break :blk null;
+        if (!p.ready or p.prog == null) break :blk null;
+        break :blk d.gpa.dupe(u8, p.text) catch null;
+    };
+    const authored = text orelse {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{{\"error\":\"no policy \\\"{s}\\\" ready to run\"}}", .{hello.policy}) catch
+            "{\"error\":\"no such policy\"}";
+        _ = writeFrame(conn, msg);
+        _ = linux.close(conn);
+        return;
+    };
+    defer d.gpa.free(authored);
+
+    var outcome: Outcome = .{};
+    const prog = compileText(d.gpa, authored, hello.policy, &outcome) catch {
+        if (outcome.faults) |f| d.gpa.destroy(f);
+        _ = writeFrame(conn, "{\"error\":\"policy no longer compiles\"}");
+        _ = linux.close(conn);
+        return;
+    };
+    var keep = false;
+    defer if (!keep) prog.deinit();
+
+    if (handoverConflict(prog)) |name| {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{{\"error\":\"policy watches {s}, which the handover itself uses; the launch would freeze before exec\"}}",
+            .{name},
+        ) catch "{\"error\":\"policy watches a call the handover needs\"}";
+        _ = writeFrame(conn, msg);
+        _ = linux.close(conn);
+        return;
+    }
+
+    const filter = assemble(d.gpa, prog) catch {
+        _ = writeFrame(conn, "{\"error\":\"watchlist does not fit a filter\"}");
+        _ = linux.close(conn);
+        return;
+    };
+    defer d.gpa.free(filter);
+
+    const session = d.nextSession();
+    var reply: [128]u8 = undefined;
+    const head = std.fmt.bufPrint(&reply, "{{\"session\":{d}}}", .{session}) catch {
+        _ = linux.close(conn);
+        return;
+    };
+    if (!writeFrame(conn, head)) {
+        _ = linux.close(conn);
+        return;
+    }
+
+    // The caller's stdin, stdout and stderr, in that order. They arrive only
+    // after the reply above, so a refusal never races the handover.
+    var stdio: [3]i32 = .{ -1, -1, -1 };
+    for (&stdio) |*fd| fd.* = recvFd(conn);
+    defer for (stdio) |fd| {
+        if (fd >= 0) _ = linux.close(fd);
+    };
+    if (stdio[0] < 0 or stdio[1] < 0 or stdio[2] < 0) {
+        _ = writeFrame(conn, "{\"error\":\"no stdio from the caller\"}");
+        _ = linux.close(conn);
+        return;
+    }
+
+    // Render argv once, here, so /sessions can hand it back untouched.
+    var argv_json: [max_argv_json]u8 = undefined;
+    var aw = std.Io.Writer.fixed(&argv_json);
+    aw.writeByte('[') catch {};
+    for (hello.argv, 0..) |arg, i| {
+        if (i != 0) aw.writeByte(',') catch break;
+        writeJsonString(&aw, arg) catch break;
+    }
+    aw.writeByte(']') catch {};
+
+    // Everything the child needs as C strings, built before the fork: a child
+    // of a multithreaded process must not allocate, and after the fork this
+    // one is also running under its own filter.
+    var arena = std.heap.ArenaAllocator.init(d.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cargv, const cenv, const cwd_z = launchStrings(a, hello) catch {
+        _ = writeFrame(conn, "{\"error\":\"argv or environment too large\"}");
+        _ = linux.close(conn);
+        return;
+    };
+
+    // CLOEXEC on both ends: the child hands the listener over this pair and
+    // then execs, and the pair must not survive into the target.
+    var sv: [2]i32 = undefined;
+    if (failed(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv))) {
+        _ = writeFrame(conn, "{\"error\":\"no socketpair for the handover\"}");
+        _ = linux.close(conn);
+        return;
+    }
+
+    d.openSession(session, hello.policy, hello, aw.buffered());
+
+    const child: isize = @bitCast(linux.fork());
+    if (child < 0) {
+        _ = linux.close(sv[0]);
+        _ = linux.close(sv[1]);
+        d.closeSession(session, null);
+        _ = writeFrame(conn, "{\"error\":\"fork failed\"}");
+        _ = linux.close(conn);
+        return;
+    }
+
+    if (child == 0) {
+        // Nothing here may allocate, take a lock, or return.
+        _ = linux.close(sv[0]);
+
+        // The caller's terminal becomes the target's. The received descriptors
+        // are above 2 because this process holds its own 0, 1 and 2, so the
+        // duplication cannot clobber a source.
+        for (stdio, 0..) |fd, i| {
+            if (failed(linux.dup3(fd, @intCast(i), 0))) {
+                childSays("[warden] could not attach the caller's stdio\n");
+                std.process.exit(126);
+            }
+            _ = linux.close(fd);
+        }
+
+        // The target runs where the caller ran, not where the daemon was
+        // started. A relative path in argv means nothing otherwise.
+        if (failed(linux.chdir(cwd_z))) {
+            childSays("[warden] could not enter the caller's directory\n");
+            std.process.exit(126);
+        }
+
+        // Its own process group, so the whole tree can be ended together when
+        // the caller goes away. The daemon is not a terminal's foreground job,
+        // so the target was never going to receive the caller's Ctrl-C.
+        _ = linux.setpgid(0, 0);
+
+        // The filter starts here. Only sendmsg, close and execve run under it,
+        // which is what handoverConflict refuses a policy for watching.
+        const nfd = installFilter(filter);
+        if (nfd < 0) {
+            childSays("[warden] could not install the filter\n");
+            std.process.exit(126);
+        }
+        sendFd(sv[1], nfd);
+        // Required, not optional: a target holding its own listener could
+        // answer its own notifications, which is the whole wall gone.
+        _ = linux.close(nfd);
+
+        const rc = linux.execve(cargv[0].?, cargv.ptr, cenv.ptr);
+        // Why it failed matters more here than anywhere else. A policy that
+        // denied the exec and a file that was never executable both end the run
+        // before it starts, and only one of them is warden's doing; an operator
+        // reading "cannot exec" goes looking in the wrong place.
+        // execve only returns on failure, and only as -errno.
+        const errno: linux.E = @enumFromInt(@as(u16, @intCast(-@as(isize, @bitCast(rc)))));
+        const why: []const u8 = switch (errno) {
+            .PERM => "denied: the policy refused this exec",
+            .ACCES => "not executable: chmod +x it, or run its interpreter",
+            .NOENT => "no such file: execve does not search PATH, and a bare name is relative to the cwd",
+            .NOEXEC => "not an executable format, and it has no #! line",
+            else => |e| @tagName(e),
+        };
+        var msg: [512]u8 = undefined;
+        childSays(std.fmt.bufPrint(&msg, "[warden] cannot exec {s}: {s}\n", .{
+            hello.argv[0], why,
+        }) catch "[warden] cannot exec\n");
+        std.process.exit(127);
+    }
+
+    _ = linux.close(sv[1]);
+    const nfd = recvFd(sv[0]);
+    _ = linux.close(sv[0]);
+    if (nfd < 0) {
+        d.closeSession(session, null);
+        _ = writeFrame(conn, "{\"error\":\"the target never handed over its listener\"}");
+        _ = linux.close(conn);
+        return;
+    }
+
+    const notifier = std.Thread.spawn(.{}, superviseThread, .{
+        d, session, nfd, conn, prog, @as(i32, @intCast(child)),
+    }) catch {
+        d.closeSession(session, null);
+        _ = linux.close(nfd);
+        _ = linux.close(conn);
+        return;
+    };
+    notifier.detach();
+    keep = true;
+}
+
+/// argv, environment and working directory as the C strings execve wants. Built
+/// in the parent: a forked child of a multithreaded process must not allocate.
+fn launchStrings(
+    a: std.mem.Allocator,
+    hello: Hello,
+) !struct { [:null]const ?[*:0]const u8, [:null]const ?[*:0]const u8, [*:0]const u8 } {
+    const cargv = try a.allocSentinel(?[*:0]const u8, hello.argv.len, null);
+    for (hello.argv, 0..) |arg, i| cargv[i] = (try a.dupeZ(u8, arg)).ptr;
+
+    const cenv = try a.allocSentinel(?[*:0]const u8, hello.env.len, null);
+    for (hello.env, 0..) |entry, i| cenv[i] = (try a.dupeZ(u8, entry)).ptr;
+
+    return .{ cargv, cenv, (try a.dupeZ(u8, hello.cwd)).ptr };
+}
+
+fn acceptLoop(d: *Daemon, lfd: i32) void {
+    while (true) {
+        const rc = linux.accept(lfd, null, null);
+        if (failed(rc)) continue;
+        attach(d, @intCast(@as(isize, @bitCast(rc))));
+    }
+}
+
+fn usage() noreturn {
+    std.debug.print(
+        \\warden - syscall-level supervision for untrusted processes
+        \\
+        \\  warden start                  run the daemon: policies, verdicts, UI
+        \\  warden run <policy> <cmd>...  run <cmd> governed by <policy>
+        \\  warden probe                  self-contained demo, no daemon needed
+        \\
+    , .{});
+    std.process.exit(2);
+}
+
+/// Shared by start and probe: the store, the policies on disk, the HTTP server.
+fn newDaemon(init: std.process.Init) Daemon {
+    var d = Daemon{
+        .io = init.io,
+        .gpa = init.gpa,
+        .store = .{ .gpa = init.gpa, .io = init.io },
+    };
+    // Policies live under HOME. Without one the store still works, it just
+    // does not outlive the daemon, and saying so beats writing somewhere the
+    // operator did not ask for.
+    if (init.minimal.environ.getPosix("HOME")) |home| {
+        const dir = std.fmt.bufPrint(&d.store.dir_buf, "{s}/.warden/policies", .{home}) catch "";
+        if (dir.len != 0) {
+            if (std.Io.Dir.cwd().createDirPath(init.io, dir)) {
+                d.store.dir_len = dir.len;
+            } else |e| std.debug.print("[store] {s}: {s}; policies will not persist\n", .{ dir, @errorName(e) });
+        }
+    } else std.debug.print("[store] no HOME; policies will not persist\n", .{});
+    return d;
+}
+
+fn startDaemon(init: std.process.Init) !void {
+    var daemon = newDaemon(init);
+    daemon.store.loadAll();
+
+    var pbuf: [max_cwd]u8 = undefined;
+    const sock = controlPath(init.minimal.environ, &pbuf);
+    const lfd = listenControl(sock);
+    if (lfd < 0) {
+        std.debug.print("cannot listen on {s}\n", .{sock});
+        std.process.exit(1);
+    }
+    std.debug.print("listening on: {s}\n", .{sock});
+
+    const acceptor = try std.Thread.spawn(.{}, acceptLoop, .{ &daemon, lfd });
+    acceptor.detach();
+
+    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", ui_port) catch unreachable;
+    try htz.serve(*Daemon, init.io, addr, &daemon, httpHandler);
+}
+
+/// warden run <policy> <cmd>... The filter comes from the daemon, is installed
+/// here, and is inherited forward across the exec below. It cannot be attached
+/// to a process that is already running, which is why this has to be the
+/// target's exec-time ancestor.
+// `warden run` does not launch anything. It hands the daemon what it needs to
+// launch on its behalf and then does nothing but wait, because the daemon must
+// be an ancestor of the target: under Yama's default ptrace_scope only an
+// ancestor may read /proc/<pid>/mem, and reading a path argument out of a
+// frozen process is how every path rule works.
+//
+// The obvious design — fork here, install the filter, exec — was the one that
+// failed. PR_SET_PTRACER can name the daemon as a permitted ptracer, but that
+// declaration belongs to the declaring process alone and is not inherited
+// across fork. The first thing a build script does is fork, and from that
+// point every path read is EACCES, every path is unreadable, and every call
+// halts for a human who has nothing to look at. `warden probe` never had the
+// problem, because there the daemon forks the tree.
+fn runTarget(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    const policy = args.next() orelse usage();
+
+    var argv: std.ArrayList([:0]const u8) = .empty;
+    defer argv.deinit(init.gpa);
+    while (args.next()) |a| try argv.append(init.gpa, a);
+    if (argv.items.len == 0) usage();
+
+    var pbuf: [max_cwd]u8 = undefined;
+    const sock = controlPath(init.minimal.environ, &pbuf);
+    const ctl = connectControl(sock);
+    if (ctl < 0) {
+        std.debug.print("no daemon at {s}; start one with `warden start`\n", .{sock});
+        std.process.exit(1);
+    }
+
+    var cwd_buf: [max_cwd]u8 = undefined;
+    const cwd_len = std.process.currentPath(init.io, &cwd_buf) catch 0;
+
+    const hello = try init.gpa.alloc(u8, control_frame_max);
+    defer init.gpa.free(hello);
+    var hw = std.Io.Writer.fixed(hello);
+    try hw.writeAll("{\"policy\":");
+    try writeJsonString(&hw, policy);
+    try hw.writeAll(",\"cwd\":");
+    try writeJsonString(&hw, cwd_buf[0..cwd_len]);
+    try hw.print(",\"pid\":{d},\"argv\":[", .{linux.getpid()});
+    for (argv.items, 0..) |a, i| {
+        if (i != 0) try hw.writeByte(',');
+        try writeJsonString(&hw, a);
+    }
+    // The target's environment is this process's, not the daemon's. A daemon
+    // started from another shell has a different PATH, no NODE_ENV and no
+    // HOME, and a build script that inherited it would behave differently
+    // under warden than without it — which is the one thing a supervisor must
+    // never do.
+    try hw.writeAll("],\"env\":[");
+    for (init.minimal.environ.block.slice, 0..) |entry, i| {
+        if (i != 0) try hw.writeByte(',');
+        try writeJsonString(&hw, std.mem.span(entry.?));
+    }
+    try hw.writeAll("]}");
+    if (!writeFrame(ctl, hw.buffered())) {
+        std.debug.print("daemon closed the connection\n", .{});
+        std.process.exit(1);
+    }
+
+    var frame: [1024]u8 = undefined;
+    const body = readFrame(ctl, &frame) orelse {
+        std.debug.print("daemon closed the connection\n", .{});
+        std.process.exit(1);
+    };
+    const Reply = struct { session: u64 };
+    var parsed = std.json.parseFromSlice(Reply, init.gpa, body, .{}) catch {
+        // The only other frame the daemon sends here is a refusal, and it says
+        // why.
+        std.debug.print("{s}\n", .{body});
+        std.process.exit(1);
+    };
+    defer parsed.deinit();
+
+    // The target's stdio is this terminal's, handed over as three descriptors.
+    // Nothing else would do: the daemon's own stdout goes wherever the daemon
+    // was started, and a build script's output belongs to whoever ran it.
+    sendFd(ctl, 0);
+    sendFd(ctl, 1);
+    sendFd(ctl, 2);
+
+    // Say where the decisions happen. A halted call makes the target look hung
+    // with nothing on stdout to explain it, and the operator is the one holding
+    // it up: a run that is waiting must say what it is waiting for.
+    std.debug.print("[warden] session {d}, {s}\n[warden] frozen calls wait for a decision at {s}\n", .{
+        parsed.value.session, policy, ui_url,
+    });
+
+    // From here this process exists only to hold the socket open and to carry
+    // the exit status back. Closing it is what tells the daemon the operator
+    // has gone, and the daemon ends the run when that happens.
+    var fbuf: [64]u8 = undefined;
+    const bye = readFrame(ctl, &fbuf) orelse {
+        std.debug.print("[warden] the daemon ended the session without saying how\n", .{});
+        std.process.exit(1);
+    };
+    var farewell = std.json.parseFromSlice(Farewell, init.gpa, bye, .{}) catch {
+        std.debug.print("{s}\n", .{bye});
+        std.process.exit(1);
+    };
+    defer farewell.deinit();
+    _ = linux.close(ctl);
+    std.process.exit(@intCast(@as(u8, @truncate(@as(u32, @bitCast(farewell.value.exit))))));
+}
+
+/// The self-contained demo, and the only end-to-end check that needs no
+/// daemon, no policy on disk and no second terminal.
+fn runProbe(init: std.process.Init) !void {
     var sv: [2]i32 = undefined;
     if (failed(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &sv)))
         return error.SocketPair;
@@ -1471,24 +3244,52 @@ pub fn main(init: std.process.Init) !void {
     if (nfd < 0) return error.RecvFd;
 
     const prog = try probeProgram(init.gpa, "supervisor");
-    defer prog.deinit();
 
-    var daemon = Daemon{ .io = init.io };
+    var daemon = newDaemon(init);
+    daemon.store.loadAll();
     const session = daemon.nextSession();
 
     // The notify loop runs on its own OS thread: it blocks in ppoll and in
     // ioctl against a frozen process, and must not share a scheduler with the
     // HTTP server.
-    const notifier = try std.Thread.spawn(.{}, superviseThread, .{ &daemon, session, nfd, sv[0], prog, deny });
+    const notifier = try std.Thread.spawn(.{}, superviseThread, .{ &daemon, session, nfd, sv[0], prog, 0 });
     notifier.detach();
 
-    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", 7878) catch unreachable;
+    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", ui_port) catch unreachable;
     try htz.serve(*Daemon, init.io, addr, &daemon, httpHandler);
 }
 
-fn superviseThread(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, deny: bool) void {
-    supervise(d, session, nfd, ctl, prog, deny) catch {};
-    std.debug.print("[supervisor] session {d} ended\n", .{session});
+pub fn main(init: std.process.Init) !void {
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    _ = args.skip(); // program name
+    const cmd = args.next() orelse usage();
+
+    if (std.mem.eql(u8, cmd, "start")) return startDaemon(init);
+    if (std.mem.eql(u8, cmd, "run")) return runTarget(init, &args);
+    if (std.mem.eql(u8, cmd, "probe")) return runProbe(init);
+    usage();
+}
+
+fn superviseThread(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, child: i32) void {
+    var exit_code: ?i32 = null;
+    supervise(d, session, nfd, ctl, prog, child, &exit_code) catch {};
+    d.closeSession(session, exit_code);
+
+    // The caller is holding the socket open waiting for exactly this, and it
+    // is the only thing it will ever hear back.
+    if (child != 0) {
+        var bye: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&bye, "{{\"exit\":{d}}}", .{exit_code orelse -1}) catch "{\"exit\":-1}";
+        _ = writeFrame(ctl, text);
+    }
+    _ = linux.close(nfd);
+    _ = linux.close(ctl);
+    prog.deinit();
+    if (exit_code) |code| {
+        std.debug.print("[supervisor] session {d} ended, exit {d}\n", .{ session, code });
+    } else {
+        std.debug.print("[supervisor] session {d} ended\n", .{session});
+    }
 }
 
 test "AUDIT_ARCH matches the kernel's tag for this target" {
@@ -1659,8 +3460,9 @@ fn oneEntry(comptime entry: []const u8) []const u8 {
     return "{\"describe\":\"d\",\"watchlist\":[" ++ entry ++ "]}";
 }
 
-/// The policy is refused, and some fault says `needle`. Which fault it is does
-/// not matter here; the one-pass test below is where the paths are the point.
+/// The policy is refused, and some fault matches `needle` in its path or its
+/// message. Which fault it is does not matter here; the one-pass test below is
+/// where the exact paths are the point.
 fn expectFault(src: []const u8, needle: []const u8) !void {
     const gpa = std.testing.allocator;
     var parsed = try parsePolicy(gpa, src, null);
@@ -1669,6 +3471,7 @@ fn expectFault(src: []const u8, needle: []const u8) !void {
     try std.testing.expectError(error.InvalidPolicy, compile(gpa, parsed.value, &faults));
     for (0..faults.len) |i| {
         if (std.mem.indexOf(u8, faults.message(i), needle) != null) return;
+        if (std.mem.indexOf(u8, faults.path(i), needle) != null) return;
     }
     std.debug.print("\n  wanted a fault containing: {s}\n", .{needle});
     for (0..faults.len) |i|
@@ -1728,8 +3531,15 @@ test "policies that cannot mean what they say are refused" {
     try expectFault(oneEntry("{\"syscall\":\"frobnicate\"}"), "no syscall \"frobnicate\"");
 
     // An entry that parses but could never fire.
-    try expectFault(oneEntry("{\"syscall\":\"openat\",\"rules\":[]}"), "never matches");
     try expectFault(oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[]}]}"), "match every call");
+
+    // A policy that governs nothing, and one the AI would be told nothing about.
+    try expectFault("{\"describe\":\"d\",\"watchlist\":[]}", "watchlist");
+    try expectFault("{\"describe\":\"\",\"watchlist\":[{\"syscall\":\"openat\"}]}", "describe");
+
+    // The name is a command-line handle and a filename.
+    try expectFault("{\"name\":\"My Policy\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}]}", "lower-case");
+    try expectFault("{\"name\":\"../etc/passwd\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}]}", "lower-case");
 
     // Out of range register slot.
     try expectFault(
@@ -1816,6 +3626,49 @@ test "every fault in one pass, each addressed to the field that caused it" {
     // The location is the path, so it is not repeated in the prose.
     for (0..faults.len) |i|
         try std.testing.expect(std.mem.indexOf(u8, faults.message(i), "watchlist[1]") == null);
+}
+
+test "a refused policy hands its faults to the caller, not to the allocator" {
+    const gpa = std.testing.allocator;
+    // The API answers every failure with errors[], so the Faults compileText
+    // fills has to outlive it. Reading a message back is the whole contract.
+    var outcome: Outcome = .{};
+    try std.testing.expectError(error.InvalidPolicy, compileText(
+        gpa,
+        "{\"name\":\"broken\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"conect\"}]}",
+        null,
+        &outcome,
+    ));
+    // A refusal still says which policy it was about, even though nothing
+    // about it compiled.
+    try std.testing.expectEqualStrings("broken", outcome.name());
+    const f = outcome.faults.?;
+    defer gpa.destroy(f);
+    try std.testing.expectEqual(@as(usize, 1), f.len);
+    try std.testing.expectEqualStrings("watchlist[0].syscall", f.path(0));
+    try std.testing.expect(std.mem.indexOf(u8, f.message(0), "did you mean") != null);
+
+    // A document that does not parse has no field to blame, so the path is
+    // empty and the UI reports it against the policy as a whole. It arrives as
+    // InvalidPolicy like every other refusal: the caller renders errors[]
+    // either way, and a std.json error tag is not something it can act on.
+    var torn: Outcome = .{};
+    try std.testing.expectError(error.InvalidPolicy, compileText(gpa, "{\"describe\":", null, &torn));
+    const t = torn.faults.?;
+    defer gpa.destroy(t);
+    try std.testing.expectEqualStrings("", t.path(0));
+
+    // A name in the body that disagrees with the address it was PUT to.
+    var wrong: Outcome = .{};
+    try std.testing.expectError(error.InvalidPolicy, compileText(
+        gpa,
+        "{\"name\":\"a\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}]}",
+        "b",
+        &wrong,
+    ));
+    const x = wrong.faults.?;
+    defer gpa.destroy(x);
+    try std.testing.expectEqualStrings("name", x.path(0));
 }
 
 test "named constants and negative literals resolve as operands" {
@@ -1966,10 +3819,17 @@ test "the filter notifies on exactly the watchlist" {
     }
 }
 
-test "an empty watchlist passes everything" {
+test "a filter with no watches still guards the ABI" {
     const gpa = std.testing.allocator;
-    const prog, const filter = try buildFilter(gpa, &[_][]const u8{});
+    // compile() refuses an empty watchlist now, so this goes at the assembler
+    // directly: with no search tree to emit, the arch guard and the trailing
+    // allow still have to stand on their own.
+    const arena = try gpa.create(std.heap.ArenaAllocator);
+    arena.* = .init(gpa);
+    const prog: Program = .{ .arena = arena, .describe = "t", .watches = &.{} };
     defer prog.deinit();
+
+    const filter = try assemble(gpa, prog);
     defer gpa.free(filter);
     for ([_]u32{ 0, 34, 56, 221, 599 }) |nr|
         try std.testing.expectEqual(SECCOMP.RET.ALLOW, runFilter(filter, callOf(nr)).ret);
@@ -2128,4 +3988,41 @@ test "verdicts, including calls that could not be decided" {
     try std.testing.expectEqual(Verdict.halt, decide(prog.find(@intFromEnum(linux.SYS.connect)).?.*, viewOf(@splat(0), null)));
 
     try expectFault(oneEntry("{\"syscall\":\"connect\",\"filter\":\"deny\"}"), "never halts");
+}
+
+test "the id the wire names a call by is one a JSON client can hold" {
+    // The kernel seeds a listener's notification counter with get_random_u64,
+    // so a real id looks like this. It is not representable as a double, and
+    // JSON numbers in a browser are doubles: the id came back from /decision
+    // rounded, matched no frozen call, and every verdict 404'd.
+    const kernel_id: u64 = 939990451395828796;
+    try std.testing.expect(@as(u64, @intFromFloat(@as(f64, @floatFromInt(kernel_id)))) != kernel_id);
+
+    var d = Daemon{ .io = undefined, .gpa = std.testing.allocator, .store = undefined };
+    var req = std.mem.zeroes(SECCOMP.notif);
+    req.id = kernel_id;
+    req.pid = 4242;
+    const watch = Watch{
+        .nr = 0,
+        .syscall = "openat",
+        .filter = .allow,
+        .reason = null,
+        .clauses = &.{},
+        .shows = null,
+    };
+
+    // The wire id is the daemon's own counter, and it survives the round trip
+    // through a double intact.
+    const call_id: u64 = 3;
+    try std.testing.expect(d.claim(1, call_id, req, watch, viewOf(@splat(0), null)));
+    try std.testing.expectEqual(call_id, d.halts[0].notif_id);
+    try std.testing.expectEqual(kernel_id, d.halts[0].kernel_id);
+    try std.testing.expectEqual(call_id, @as(u64, @intFromFloat(@as(f64, @floatFromInt(call_id)))));
+
+    // A call is addressed by what the wire was told, never by what the kernel
+    // calls it — the two must not be interchangeable.
+    try std.testing.expect(!d.decideHalt(1, kernel_id, true, null));
+    try std.testing.expect(!d.decideHalt(2, call_id, true, null));
+    try std.testing.expect(d.decideHalt(1, call_id, true, null));
+    try std.testing.expectEqual(kernel_id, d.halts[0].kernel_id);
 }

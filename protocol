@@ -9,24 +9,33 @@ Channels
 
 Two, both local, both between processes warden owns:
 
-    launcher -> daemon    unix socket at $XDG_RUNTIME_DIR/warden.sock. Hands
-                          over the seccomp notify fd and identifies the
-                          session. See Attachment.
+    warden run -> daemon  unix socket at $XDG_RUNTIME_DIR/warden.sock. Asks
+                          the daemon to launch and hands over the caller's
+                          stdio; the daemon forks the target and keeps the
+                          seccomp notify fd to itself. See Attachment.
     daemon -> UI          HTTP on 127.0.0.1:7878. One SSE stream out, POST
                           back for verdicts.
 
 Nothing here is authenticated. Both channels are local-only by construction: a
 unix socket in the user's runtime dir, and a listener bound to loopback. The
-notify fd is the capability; anything holding it governs the session.
+notify fd never leaves the daemon process; the control socket is the
+capability instead — closing it is what ends the session.
 
 --
 Identity
 
-A frozen call is named by (session, notif_id). notif_id is the kernel
-notification id: stable for the life of the halt, unique within a session, and
-the value every request and event uses to point at that call. It is not a stream
-position. There is no daemon-wide sequence and no gap counter; reconnect replays
-pending (see /events).
+A frozen call is named by (session, notif_id). notif_id is a per-session
+counter starting at 1: stable for the life of the halt, unique within a session,
+and the value every request and event uses to point at that call. It is not a
+stream position. There is no daemon-wide sequence and no gap counter; reconnect
+replays pending (see /events).
+
+It is deliberately not the kernel's notification id. The kernel seeds a
+listener's counter with a random u64, and a JSON number above 2^53 does not
+survive a JavaScript client's parse: the id came back rounded, named no frozen
+call, and every /decision answered 404. The kernel's id stays inside the daemon,
+where it is only ever an argument to an ioctl. A client may hold notif_id as an
+ordinary number.
 
 --
 HTTP
@@ -43,6 +52,11 @@ Frames are:
 with a blank line between. A ": ping" comment goes out every five seconds so a
 client that has gone away is noticed rather than held open.
 
+Live frames also carry an "id: <n>" line. That is the daemon's ring position,
+not a notif_id and not a sequence a client has to track: it exists so ?after=n
+can resume a stream that dropped. Replayed halts have no ring position and
+carry no id. A client that ignores id entirely loses nothing.
+
 On connect the daemon first replays every currently-pending halt as fresh halt
 events, then streams live. This is idempotent: notif_id dedups, so the UI
 reconciles its pending set against the replay. A missed halt cannot hide, because
@@ -58,15 +72,32 @@ calls frozen right now.
 
     GET /pending
 
-    {"pending":[{"session":1,"notif_id":90422}]}
+    {"pending":[{"session":1,"notif_id":7}]}
 
 Calls frozen right now, waiting on a human. A UI that connects late reads this to
 know what still needs deciding. Redundant with the connect-time replay, kept as a
 plain poll for a client that wants to ask rather than stream.
 
+    GET /sessions
+
+    {"sessions":[{"session":1,"root_pid":93860,"started_ms":1787413055000,
+                  "policy":"frontend","cwd":"/srv/app","argv":["/usr/bin/node","server.js"],
+                  "ended_ms":null,"exit":null}]}
+
+What a session is, which the event stream cannot say. Events name a session and
+nothing more, so a tab reads this once when it first sees an id it does not
+know, and again when the session ends if it wants the exit status.
+
+ended_ms and exit are null while the run is live. exit stays null if the
+daemon itself went down before it could report, which is not the same as
+exiting 0.
+
+Sessions since the daemon came up, oldest ended ones evicted first once the
+table is full. A live session is never evicted.
+
     POST /decision
 
-    {"session":1,"notif_id":90422,"action":"allow","reason":"deploy key, expected"}
+    {"session":1,"notif_id":7,"action":"allow","reason":"deploy key, expected"}
 
 Resolves a frozen call. action is allow or deny; reason is optional operator
 text. notif_id names the call.
@@ -79,13 +110,13 @@ every tab converges.
 
     POST /analyze
 
-    {"session":1,"notif_id":90422}
+    {"session":1,"notif_id":7}
 
 Requests AI advice on a frozen call. Explicit operator action, never automatic.
 Does NOT resolve the halt: the call stays frozen and still needs a /decision.
 
-Replies {"requested":true} on 200, or {"applied":false} on 404 if that call is no
-longer pending. Advice arrives asynchronously as an event (verdict advice). The
+Replies {"requested":true} on 200, or {"requested":false} on 404 if that call is
+no longer pending. Advice arrives asynchronously as an event (verdict advice). The
 call's contents do not leave for the AI endpoint until this is called.
 
     (malformed or oversized body is 400; bodies are capped at 1KB.)
@@ -221,13 +252,14 @@ Event
 
     {
       "session": 1,
-      "notif_id": 90422,
+      "notif_id": 7,
       "time_ms": 1787413055501,
       "pid": 93863,
       "nr": 34,
       "syscall": "mkdirat",
       "verdict": "halt",
       "path": "/tmp/warden_probe",
+      "path_unread": false,
       "reason": "scratch dirs only",
       "ai_reason": null,
       "human_reason": null
@@ -235,7 +267,8 @@ Event
 
     session      — which session this call belongs to. The demux key.
     notif_id     — names the frozen call. Stable for its life, unique in the
-                   session. The value passed back to /decision and /analyze.
+                   session, and always a safe integer. The value passed back to
+                   /decision and /analyze.
     time_ms      — unix milliseconds, wall clock.
     pid          — the thread that made the call, not the session root. A target
                    may fork a tree; every call still arrives on one session.
@@ -243,8 +276,18 @@ Event
                    arm64 and something else on x86_64, so display the name.
     syscall      — the name as the policy wrote it.
     verdict      — cont, halt, advice, allow, or deny. See below.
-    path         — the resolved path argument, or null when it could not be read.
-    reason       — the watchlist entry's reason (why the call was watched), or null.
+    path         — the resolved path argument, or null. Null covers two facts,
+                   which path_unread separates.
+    path_unread  — a path argument was asked for and could not be read out of
+                   the target. False with a null path means the call has no
+                   path argument to resolve: connect, socket and bind never
+                   have one, and nothing failed. Which slot holds the path
+                   follows the policy, not the syscall (execve carries it in
+                   arg0, openat in arg1), so the daemon reports the first slot
+                   a rule asked about.
+    reason       — the watchlist entry's reason (why the call was watched), or
+                   null. On a call refused by the concurrency cap it names the
+                   cap instead, since no entry decided that one.
     ai_reason    — the AI's advice. Only on an advice event, else null.
     human_reason — the operator's note from /decision. Only on allow/deny, else null.
 
@@ -260,8 +303,11 @@ all sharing session, notif_id, pid, and syscall:
 The terminal event (allow or deny) replaces the pending row. Only halt and cont
 originate at the kernel; advice and the resolution follow operator actions.
 
-null path is not an error, and it is not "no path". It means the daemon could
-not read the argument out of the target, which is why the call halted.
+A null path with path_unread true is not an error and not "no path": the
+daemon could not read the argument out of the target, and that is itself why
+the call halted, since an unreadable argument is neither a match nor a miss.
+A null path with path_unread false is the ordinary case of a call that has no
+path to report.
 
 --
 Frontend
@@ -312,41 +358,57 @@ Assumptions
   new name and leaves the original stored. There is no rename in this file, and
   quietly deleting the old one is not the UI's call to make.
 
-Open
+Answered
 
-- path null is overloaded. This file says null means the daemon could not read
-  the argument, and that this is itself why the call halted. But connect,
-  socket and bind have no path argument at all: nothing failed, there is simply
-  nothing to resolve. Those are different facts sharing one encoding, and the
-  UI cannot tell them apart, so it renders both neutrally. A separate field, or
-  a sentinel distinct from null, would separate them.
+Was Open; the daemon now implements each of these, so the UI can stop guessing.
 
-- POST /api/policies with dry_run against an existing name: 409 or not? A
-  conflict is about storing, and dry_run stores nothing, so it arguably should
-  compile. This file does not say. The UI assumes the 409 still applies and
-  routes dry-run for an already-stored policy through PUT, which has no
-  conflict rule. If dry_run does exempt the conflict, say so and both paths can
-  use POST.
+- path null is overloaded. Fixed by a separate field rather than a sentinel:
+  path_unread says whether a read was attempted and failed. See Event. Additive,
+  so a client that ignores it behaves exactly as before.
 
-- Does PUT honour dry_run? PUT is specified as the same body and the same
-  validate/compile/persist. The UI relies on dry_run suppressing the persist
-  there too. If it does not, the check button on a stored policy is silently
-  saving it.
+- dry_run and the 409. dry_run never stores, on either verb. A conflict is
+  about storing and dry_run stores nothing, so POST with dry_run against an
+  existing name compiles and returns status ok rather than 409. Both check
+  paths can go through POST; the PUT workaround is no longer needed, though it
+  still works.
 
-- The 16-concurrent cap denies rather than queues. Does that denial emit an
-  event? If not, a call was refused and the operator has no record of it, which
-  is the class of event most worth keeping. A deny event with human_reason null
-  and reason naming the cap would carry it.
+- Does PUT honour dry_run? Yes. PUT with dry_run validates, compiles, persists
+  nothing, and still 404s if the name does not exist, because it addresses
+  something that has to be there. The check button on a stored policy is not
+  silently saving.
 
-- /analyze replies {"requested":true} on 200 but {"applied":false} on 404. The
-  key changes between the two, unlike /decision. The UI keys off the HTTP
-  status and reads neither name. If that is a copy-paste it is worth fixing
-  before a client depends on one of them.
+- The 16-concurrent cap emits an event. A call refused for want of a slot gets
+  a deny event with human_reason null and reason naming the cap, so a refusal
+  nobody was asked about still leaves a record.
 
-- Resolved history has no endpoint. This file says it lives in the session log
-  on disk, and readme, Storage cites GET /events?after=<offset>&limit=N, but
-  /events takes no query parameters. Nothing can read a decision back after a
-  reload, so the UI holds resolved rows in memory for the life of the page.
+- /analyze's 404 body is {"requested":false}, matching its 200. The old
+  {"applied":false} was a copy-paste and is gone.
+
+- Sessions have a carrier: GET /sessions, above. argv, cwd, root pid and exit
+  status arrive there rather than on the stream, so the event shape stays what
+  it is: one envelope, per call, discriminated by verdict. A session still
+  comes into existence the moment an event names it; this only fills the tab in.
+
+- DELETE answers 409 when a session is running under the policy, naming it.
+
+- A bare watchlist entry now reports a path. No rule asks for one, so the
+  daemon resolves the slot the syscall is known to carry (execve arg0, openat
+  arg1, and so on) purely for display. It decides nothing: a slot that cannot
+  be read this way does not set path_unread, because no rule needed it.
+
+Decided, not built
+
+- Resolved history has no endpoint, and will not get one before the session log
+  exists. /events?after=<n> resumes from the daemon's 512-event ring and
+  nothing older survives a restart, so holding resolved rows in memory for the
+  life of the page is right, and is the plan rather than a stopgap.
+
+- The AI endpoint. POST /analyze is real: it validates the call, leaves it
+  frozen, and emits an advice event. Nothing is sent anywhere, and ai_reason
+  says so rather than inventing advice. The outbound request is the only part
+  missing, and the event shape will not change when it lands.
+
+- cgroup v2 scoping. readme describes it; nothing does it yet.
 
 Routing: only the policy API sits under /api. The stream, /pending, /decision,
 /analyze and /health are at the root, so a dev proxy forwards each by name
@@ -355,7 +417,75 @@ rather than one prefix.
 --
 Attachment
 
-Not yet implemented. The launcher sends the notify fd over SCM_RIGHTS with a
-HELLO frame naming argv, cwd, root pid and policy; the daemon replies with a
-session id. The frame layout will be written here when it exists. The model is
-in readme under Attachment model.
+$XDG_RUNTIME_DIR/warden.sock, or /tmp/warden.sock without one. Frames are a
+u32 little-endian length followed by that many bytes of JSON. `warden run` is
+a thin client: it does not fork or exec anything itself. The daemon does,
+because path arguments are read from /proc/<pid>/mem, and under Yama's default
+ptrace_scope only an ancestor may do that. PR_SET_PTRACER was tried first and
+rejected: the declaration is not inherited across fork, so the moment a target
+forks — the first thing almost anything does — every path beneath it reads
+back EACCES, every path rule degrades to "unreadable", and unreadable halts.
+That is silent and total, and a build script is nothing but subprocesses. The
+daemon being the actual ancestor of the whole tree is what makes path rules
+hold below the first fork.
+
+    1. warden run -> daemon    HELLO
+
+       {"policy":"frontend","cwd":"/srv/app","pid":93860,
+        "argv":["/usr/bin/node","server.js"],
+        "env":["PATH=/usr/bin","HOME=/home/op", ...]}
+
+       cwd and env are the caller's, explicitly, because the daemon does the
+       fork: a target must not inherit the daemon's working directory or the
+       daemon's environment, and neither is recoverable from the caller
+       afterwards without the same ptrace access this design avoids needing.
+
+    2. daemon -> warden run    the session, or a refusal
+
+       {"session":1}
+
+       A refusal is {"error":"..."} and the socket closes. The policy may be
+       unknown, not compiled, or watching a call the handover itself needs
+       (see below). The policy is resolved against the daemon's in-memory set
+       and compiled fresh for this session, so a later PUT cannot reach a run
+       in flight.
+
+    3. warden run -> daemon    stdin, stdout, stderr, in that order, each over
+       SCM_RIGHTS as one byte of data
+
+       These become the target's 0, 1 and 2. Nothing else would do: the
+       daemon's own stdout goes wherever the daemon was started, and the
+       target's output belongs to whoever ran it.
+
+The daemon forks. The child attaches the caller's stdio, chdirs to the
+caller's cwd, gives itself its own process group, installs the compiled
+filter, hands the resulting notify fd back to the daemon over a second
+socketpair, and execs. The daemon is now that process's parent, so it is an
+ancestor of everything below it for as long as the tree lives — no capability,
+no sysctl, no PR_SET_PTRACER games, and it holds under fork because ancestry
+does.
+
+The control socket then carries nothing until the run ends, at which point the
+daemon sends one last frame
+
+       {"exit":0}
+
+and closes. The daemon owns the target's exit status (wait4 on its own child)
+independently of the notify fd's lifetime, because the fd can hang up before
+the exit status is known — it does, on this kernel, ahead of the process
+actually finishing. If `warden run`'s end of the socket closes first — the
+operator killed it, or it crashed — that is read as the operator leaving, and
+the daemon sends SIGKILL to the target's whole process group: a frozen call is
+a human decision in progress, and there is no one left on the other end to
+make it.
+
+The one constraint that comes out of the handover rather than the model: the
+child still calls sendmsg and close between installing the filter and
+exec'ing. A policy watching either would freeze the launch on a notification
+nobody is reading yet, so the daemon refuses it at step 2 rather than hanging
+the operator's command.
+
+The notify fd, the control socket, and the second socketpair used to hand the
+notify fd back are all CLOEXEC, so none of them survive into the target. A
+target holding its own listener could answer its own notifications, which is
+the wall gone.

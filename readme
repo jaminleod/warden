@@ -25,6 +25,16 @@ Usage
 Download your linux binary for your architecture at https://jaminleod.com/warden/download
 and run 'warden' for commands.
 
+    warden start                  the daemon: policies, verdicts, and the UI
+                                  at http://127.0.0.1:7878
+    warden run <policy> <cmd>...  run <cmd> governed by <policy>, exiting with
+                                  the target's own status
+    warden probe                  a self-contained demo needing no daemon and
+                                  no stored policy
+
+Author a policy in the UI, then run something under it. 'warden run' needs a
+daemon already listening and exits non-zero if there is none.
+
 --
 Build from source
 
@@ -262,15 +272,28 @@ the CLI log, and the UI, and listens on a unix socket ($XDG_RUNTIME_DIR/warden.s
 'warden run <policy> <cmd>' connects to the daemon socket. If no daemon is
 listening, it exits non-zero. The daemon is the only supervisor.
 
-The launcher sets NO_NEW_PRIVS, installs the seccomp filter, and hands the
-resulting notify fd to the daemon over SCM_RIGHTS with a HELLO frame (argv, cwd,
-root pid, policy name). The daemon replies with a session id and begins governing;
-the launcher then execs <cmd> and is otherwise disposable.
+'warden run' does not fork or exec anything itself: it sends a HELLO frame
+(policy name, argv, cwd, environment) and its own stdin/stdout/stderr over
+SCM_RIGHTS, then does nothing but hold the socket open and wait. The daemon
+forks the target, so the daemon is the target's exec-time ancestor. That
+matters beyond bookkeeping: path arguments come from /proc/<pid>/mem, and under
+Yama's default ptrace_scope only an ancestor may read that. A PR_SET_PTRACER
+declaration was tried first and rejected — it is not inherited across fork, so
+the moment the target forks (the first thing almost any real program does),
+every path below it reads back EACCES and every path rule halts on
+"unreadable". Actual ancestry does not have that problem; it holds all the way
+down the tree for as long as the tree lives.
 
 A filter is self-installed and inherited only forward across fork/exec, so the
-launcher must be the target's exec-time ancestor. It cannot attach to an
-already-running foreign pid. Everything persistent (log, verdicts, UI) lives in
-the daemon, decoupled from the launcher.
+child the daemon forks must install it and exec in the same breath, before
+anything it might do (including nothing) becomes a place to hide. warden
+cannot attach to an already-running foreign pid, only launch a new one under
+watch. Everything persistent (log, verdicts, UI) lives in the daemon; the
+`warden run` process is disposable, and its exit does not end the target — its
+disconnect does. The daemon owns the session end explicitly: it waits on its
+own child regardless of what the notify fd is doing, and if the operator's end
+of the socket closes first, it sends the target's whole process group SIGKILL,
+because a frozen call with no one left to decide it cannot be left frozen.
 
 A session is identified by its notify fd, not a pid. A target may fork an
 arbitrary descendant tree; every watched call arrives on the one listener fd, so
@@ -334,7 +357,8 @@ classic BPF
 fd passing and isolation
 
   https://man7.org/linux/man-pages/man3/cmsg.3.html
-    The CMSG macros and SCM_RIGHTS, for passing the notify fd launcher to daemon.
+    The CMSG macros and SCM_RIGHTS, for passing the notify fd and stdio between
+    the daemon's forked child and the daemon, and stdio from `warden run`.
 
   https://man7.org/linux/man-pages/man7/unix.7.html
     Unix-domain sockets and ancillary data, the transport for that handoff.
