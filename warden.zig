@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const htz = @import("htz.zig");
 const linux = std.os.linux;
 const SECCOMP = linux.SECCOMP;
 const BPF = linux.BPF;
@@ -765,6 +766,214 @@ fn decide(w: Watch, view: CallView) Verdict {
 }
 
 // ---------------------------------------------------------------------------
+// Session feed
+//
+// Watched calls become JSON the moment they are decided, and every reader gets
+// the same bytes: the SSE stream, and (later) the session log on disk. Events
+// are serialised once, on the supervisor thread, so a slow reader cannot hold
+// up a frozen syscall.
+
+const max_event = 1024;
+const feed_capacity = 512;
+
+/// std.Thread.Mutex is gone in 0.16 and std.Io.Mutex wants an Io, which the
+/// supervisor thread deliberately does not carry. Every critical section here
+/// is a bounded memcpy with no syscall in it, so spinning is honest.
+const SpinLock = struct {
+    held: std.atomic.Value(bool) = .init(false),
+
+    fn lock(l: *SpinLock) void {
+        while (l.held.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+
+    fn unlock(l: *SpinLock) void {
+        l.held.store(false, .release);
+    }
+};
+
+const Feed = struct {
+    mutex: SpinLock = .{},
+    slots: [feed_capacity][max_event]u8 = undefined,
+    lens: [feed_capacity]u16 = @splat(0),
+    published: u64 = 0,
+
+    fn publish(f: *Feed, json: []const u8) void {
+        if (json.len > max_event) return;
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        const i: usize = @intCast(f.published % feed_capacity);
+        @memcpy(f.slots[i][0..json.len], json);
+        f.lens[i] = @intCast(json.len);
+        f.published += 1;
+    }
+
+    fn count(f: *Feed) u64 {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        return f.published;
+    }
+
+    /// Event `seq`, if it is still in the ring. A reader that falls more than
+    /// feed_capacity behind loses the events it skipped; the session log is
+    /// what backfills those, not this.
+    fn get(f: *Feed, seq: u64, out: []u8) ?[]const u8 {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        if (seq >= f.published) return null;
+        if (f.published - seq > feed_capacity) return null;
+        const i: usize = @intCast(seq % feed_capacity);
+        const n = f.lens[i];
+        @memcpy(out[0..n], f.slots[i][0..n]);
+        return out[0..n];
+    }
+};
+
+/// JSON string escaping. Paths come from the target and can hold anything a
+/// filename can, quotes and control bytes included.
+fn writeJsonString(w: *std.Io.Writer, text: []const u8) !void {
+    try w.writeByte('"');
+    for (text) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        0...8, 11, 12, 14...31 => try w.print("\\u{x:0>4}", .{c}),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+const EventInput = struct {
+    session: u64,
+    seq: u64,
+    pid: u32,
+    nr: u32,
+    syscall: []const u8,
+    verdict: []const u8,
+    path: ?[]const u8,
+    reason: ?[]const u8,
+};
+
+fn formatEvent(io: std.Io, buf: []u8, e: EventInput) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    w.print("{{\"session\":{d},\"seq\":{d},\"time_ms\":{d},\"pid\":{d},\"nr\":{d},\"syscall\":", .{
+        e.session, e.seq, nowMs(io), e.pid, e.nr,
+    }) catch return buf[0..0];
+    writeJsonString(&w, e.syscall) catch return buf[0..0];
+    w.print(",\"verdict\":\"{s}\",\"path\":", .{e.verdict}) catch return buf[0..0];
+    if (e.path) |pp| writeJsonString(&w, pp) catch return buf[0..0] else w.writeAll("null") catch return buf[0..0];
+    w.writeAll(",\"reason\":") catch return buf[0..0];
+    if (e.reason) |r| writeJsonString(&w, r) catch return buf[0..0] else w.writeAll("null") catch return buf[0..0];
+    w.writeByte('}') catch return buf[0..0];
+    return w.buffered();
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+//
+// One SSE stream carrying every session, each frame tagged with its session id,
+// demuxed into tabs by the UI. Readers poll the ring rather than waiting on a
+// condition variable: a reader must never be able to stall the supervisor, and
+// the supervisor holds a frozen syscall while it runs.
+
+const Daemon = struct {
+    io: std.Io,
+    feed: Feed = .{},
+    sessions: std.atomic.Value(u64) = .init(0),
+
+    fn nextSession(d: *Daemon) u64 {
+        return d.sessions.fetchAdd(1, .monotonic) + 1;
+    }
+};
+
+fn nowMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+fn sleepMs(io: std.Io, ms: i64) void {
+    std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {};
+}
+
+fn queryValue(target: []const u8, key: []const u8) ?[]const u8 {
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, target[q + 1 ..], '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
+    }
+    return null;
+}
+
+fn pathOf(target: []const u8) []const u8 {
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse return target;
+    return target[0..q];
+}
+
+fn streamEvents(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
+    // ?after=N resumes; without it the client gets whatever the ring still holds.
+    var seq: u64 = if (queryValue(req.path, "after")) |v|
+        (std.fmt.parseInt(u64, v, 10) catch 0)
+    else
+        0;
+
+    try res.status(.ok);
+    try res.header("Content-Type", "text/event-stream");
+    try res.header("Cache-Control", "no-cache");
+    // The UI is served separately during development.
+    try res.header("Access-Control-Allow-Origin", "*");
+    try res.beginChunked();
+
+    var payload: [max_event]u8 = undefined;
+    var frame: [max_event + 64]u8 = undefined;
+    var idle: usize = 0;
+    while (true) {
+        const total = d.feed.count();
+        var sent = false;
+        while (seq < total) : (seq += 1) {
+            const json = d.feed.get(seq, &payload) orelse continue;
+            const text = std.fmt.bufPrint(&frame, "id: {d}\ndata: {s}\n\n", .{ seq, json }) catch continue;
+            try res.writeChunk(text);
+            sent = true;
+        }
+        if (sent) {
+            try res.writer.flush();
+            idle = 0;
+            continue;
+        }
+        idle += 1;
+        if (idle >= 100) { // roughly every five seconds
+            try res.writeChunk(": ping\n\n"); // also how a dead client is noticed
+            try res.writer.flush();
+            idle = 0;
+        }
+        sleepMs(d.io, 50);
+    }
+}
+
+fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
+    const path = pathOf(req.path);
+
+    if (std.mem.eql(u8, path, "/events")) {
+        if (req.method != .GET) return res.fail(.method_not_allowed);
+        return streamEvents(d, req, res);
+    }
+
+    if (std.mem.eql(u8, path, "/health")) {
+        var buf: [128]u8 = undefined;
+        const body = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"sessions\":{d},\"events\":{d}}}", .{
+            d.sessions.load(.monotonic), d.feed.count(),
+        }) catch return res.fail(.internal_error);
+        try res.status(.ok);
+        try res.contentType(.JSON);
+        try res.header("Access-Control-Allow-Origin", "*");
+        return res.body(body);
+    }
+
+    return res.fail(.not_found);
+}
+
+// ---------------------------------------------------------------------------
 // Argument resolution
 //
 // A path argument is a pointer into the target's address space. cBPF cannot
@@ -996,8 +1205,9 @@ fn recvFd(sock: i32) i32 {
 }
 
 // Demo supervisor: policy decides continue or halt, a human decides a halt.
-fn supervise(io: std.Io, nfd: i32, ctl: i32, prog: Program, deny: bool) !void {
+fn supervise(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, deny: bool) !void {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    var seq: u64 = 0;
     while (true) {
         // Watch the control socket alongside the listener. Not every kernel
         // wakes a seccomp listener when the last task using the filter exits
@@ -1023,6 +1233,20 @@ fn supervise(io: std.Io, nfd: i32, ctl: i32, prog: Program, deny: bool) !void {
         const view = resolveView(nfd, req, watch.*, &scratch);
         const verdict = decide(watch.*, view);
 
+        var ebuf: [max_event]u8 = undefined;
+        const base = EventInput{
+            .session = session,
+            .seq = seq,
+            .pid = req.pid,
+            .nr = @intCast(req.data.nr),
+            .syscall = watch.syscall,
+            .verdict = @tagName(verdict),
+            .path = view.paths[1],
+            .reason = watch.reason,
+        };
+        d.feed.publish(formatEvent(d.io, &ebuf, base));
+        seq += 1;
+
         std.debug.print("[supervisor] {s}({s}) pid={d} -> {s}\n", .{
             watch.syscall,
             view.paths[1] orelse "<unreadable>",
@@ -1033,17 +1257,23 @@ fn supervise(io: std.Io, nfd: i32, ctl: i32, prog: Program, deny: bool) !void {
         var resp = std.mem.zeroes(SECCOMP.notif_resp);
         resp.id = req.id;
         if (verdict == .halt) {
-            // Where the UI would ask. The freeze costs the target nothing: the
-            // thread is in interruptible sleep until the verdict arrives.
-            std.debug.print("[supervisor]   halted ({s}); asking\n", .{watch.reason orelse "no reason given"});
-            try std.Io.sleep(io, std.Io.Duration.fromSeconds(1), std.Io.Clock.awake);
+            // Where the UI asks. The freeze costs the target nothing: the
+            // thread is in interruptible sleep until the verdict arrives, so
+            // the pause here stands in for however long a human takes.
+            sleepMs(d.io, 1500);
+
+            var resolved = base;
+            resolved.seq = seq;
             if (deny) {
                 resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
-                std.debug.print("[supervisor]   DENY\n", .{});
+                resolved.verdict = "deny";
             } else {
                 resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
-                std.debug.print("[supervisor]   ALLOW\n", .{});
+                resolved.verdict = "allow";
             }
+            d.feed.publish(formatEvent(d.io, &ebuf, resolved));
+            seq += 1;
+            std.debug.print("[supervisor]   {s}\n", .{resolved.verdict});
         } else {
             resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
         }
@@ -1123,6 +1353,9 @@ pub fn main(init: std.process.Init) !void {
     if (failed(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &sv)))
         return error.SocketPair;
 
+    // Fork before anything else exists. Once the HTTP server is running this
+    // process is multithreaded, and forking then would carry over locks held
+    // by threads that do not exist in the child.
     const pid: isize = @bitCast(linux.fork());
     if (pid < 0) return error.Fork;
 
@@ -1139,10 +1372,23 @@ pub fn main(init: std.process.Init) !void {
 
     const prog = try probeProgram(init.gpa, "supervisor");
     defer prog.deinit();
-    try supervise(init.io, nfd, sv[0], prog, deny);
 
-    _ = linux.syscall4(.wait4, @bitCast(pid), 0, 0, 0);
-    std.debug.print("[supervisor] DONE\n", .{});
+    var daemon = Daemon{ .io = init.io };
+    const session = daemon.nextSession();
+
+    // The notify loop runs on its own OS thread: it blocks in ppoll and in
+    // ioctl against a frozen process, and must not share a scheduler with the
+    // HTTP server.
+    const notifier = try std.Thread.spawn(.{}, superviseThread, .{ &daemon, session, nfd, sv[0], prog, deny });
+    notifier.detach();
+
+    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", 7878) catch unreachable;
+    try htz.serve(*Daemon, init.io, addr, &daemon, httpHandler);
+}
+
+fn superviseThread(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, deny: bool) void {
+    supervise(d, session, nfd, ctl, prog, deny) catch {};
+    std.debug.print("[supervisor] session {d} ended\n", .{session});
 }
 
 test "AUDIT_ARCH matches the kernel's tag for this target" {
