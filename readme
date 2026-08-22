@@ -197,6 +197,35 @@ describe the program, or write it yourself :) Warden just defines the format.
 Policies are stored in the daemon, addressed by name (see Attachment Model).
 
 --
+Validation
+
+A policy resolves against the target ABI when it loads, and is refused if an
+entry could not fire. Refusing beats installing a filter that silently never
+matches. Unknown and duplicate keys are refused too, so a misspelled filter is
+not quietly the default.
+
+    syscall   — resolves per target. arm64 has openat but no open, clone but
+                no fork, so a policy written against x86_64 names is refused,
+                by name.
+    describe  — required.
+    rules     — optional, and the only nullable field. Omit it and every
+                occurrence halts. "rules": [] is refused, and so is a rule with
+                no predicates: the first matches nothing, the second everything.
+    args      — required within a rule.
+    entries   — one per syscall. Two entries for the same call have no defined
+                precedence, so the pair is refused rather than one picked.
+    path      — under and not_under take an absolute value. A relative one
+                never compares against a resolved path. prefix, glob and eq
+                are free.
+    scalar/fd — an integer, or the name of a constant (AF_INET, SOCK_STREAM).
+                Negative literals sign-extend, so -100 is AT_FDCWD as the
+                kernel passes it.
+    flags     — names, not numbers, resolved against this target's bit
+                positions (O_DIRECTORY is 0x4000 on arm64, 0x10000 on x86_64).
+                O_ACCMODE is a field rather than a bit, so O_RDONLY is
+                testable.
+
+--
 Attachment model
 
 'warden start' runs the supervisor daemon: it owns policies, the verdict loop,
