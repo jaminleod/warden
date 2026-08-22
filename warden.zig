@@ -5,6 +5,7 @@
 //! Author: Benjamin MacLeod
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const SECCOMP = linux.SECCOMP;
 const BPF = linux.BPF;
@@ -16,32 +17,43 @@ fn failed(rc: usize) bool {
 const sock_filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
 const sock_fprog = extern struct { len: u16, filter: [*]const sock_filter };
 
-// message header for SCM_RIGHTS fd passing
-const cmsghdr = extern struct {
-    len: usize,
-    level: i32,
-    type: i32,
-
-    const sol_socket = 1;
-    const scm_rights = 1;
-    const hdr_len = @sizeOf(cmsghdr);
-    const data_off = hdr_len;
-    const len_4 = hdr_len + 4;
-    const space_4 = hdr_len + 8;
+// Sizing for a one-fd SCM_RIGHTS payload. The header layout is std's
+// (linux.cmsghdr) but the CMSG_* macros around it are not in std, so the
+// alignment arithmetic is ours: CMSG_ALIGN rounds up to a usize.
+const cmsg = struct {
+    const fd_len = @sizeOf(i32);
+    const data_off = std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), @alignOf(usize));
+    const len_fd = data_off + fd_len; // CMSG_LEN(sizeof(int))
+    const space_fd = data_off + std.mem.alignForward(usize, fd_len, @alignOf(usize)); // CMSG_SPACE
 };
 
 
-const AT_FDCWD: usize = @bitCast(@as(isize, -100));
+const AT_FDCWD: usize = @bitCast(@as(isize, linux.AT.FDCWD));
+
+// The ABI tag the kernel reports in seccomp_data.arch. std.os.linux.AUDIT.ARCH
+// is unusable in 0.16.0 (its FRV member names an elf.EM that does not exist, so
+// touching the enum at all is a compile error) so derive it the way the kernel
+// does: ELF machine id, plus the 64-bit and endian bits.
+const AUDIT_ARCH: u32 = blk: {
+    const bit64: u32 = 0x8000_0000;
+    const le: u32 = 0x4000_0000;
+    const em: std.elf.EM = switch (builtin.cpu.arch) {
+        .x86_64 => .X86_64,
+        .aarch64 => .AARCH64,
+        else => @compileError("warden: no AUDIT_ARCH for this target"),
+    };
+    break :blk @as(u32, @intFromEnum(em)) | bit64 | le;
+};
 
 fn sendFd(sock: i32, fd: i32) void {
     var byte = [_]u8{'x'};
     var iov = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
-    var cbuf = std.mem.zeroes([cmsghdr.space_4]u8);
-    const cm: *cmsghdr = @ptrCast(@alignCast(&cbuf));
-    cm.len = cmsghdr.len_4;
+    var cbuf = std.mem.zeroes([cmsg.space_fd]u8);
+    const cm: *linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    cm.len = cmsg.len_fd;
     cm.level = linux.SOL.SOCKET;
     cm.type = linux.SCM.RIGHTS;
-    @memcpy(cbuf[cmsghdr.data_off..][0..4], std.mem.asBytes(&fd));
+    @memcpy(cbuf[cmsg.data_off..][0..cmsg.fd_len], std.mem.asBytes(&fd));
 
     var msg = linux.msghdr{
         .name = null,
@@ -59,7 +71,7 @@ fn sendFd(sock: i32, fd: i32) void {
 fn recvFd(sock: i32) i32 {
     var byte: [1]u8 = undefined;
     var iov = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
-    var cbuf = std.mem.zeroes([cmsghdr.space_4]u8);
+    var cbuf = std.mem.zeroes([cmsg.space_fd]u8);
     var msg = linux.msghdr{
         .name = null,
         .namelen = 0,
@@ -72,11 +84,11 @@ fn recvFd(sock: i32) i32 {
     if (failed(linux.syscall3(.recvmsg, @intCast(sock), @intFromPtr(&msg), 0)))
         return -1;
 
-    const cm: *cmsghdr = @ptrCast(@alignCast(&cbuf));
-    if (cm.level != linux.SOL.SOCKET or cm.type != linux.SCM.RIGHTS or cm.len < cmsghdr.len_4)
+    const cm: *linux.cmsghdr = @ptrCast(@alignCast(&cbuf));
+    if (cm.level != linux.SOL.SOCKET or cm.type != linux.SCM.RIGHTS or cm.len < cmsg.len_fd)
         return -1;
     var fd: i32 = -1;
-    @memcpy(std.mem.asBytes(&fd), cbuf[cmsghdr.data_off..][0..4]);
+    @memcpy(std.mem.asBytes(&fd), cbuf[cmsg.data_off..][0..cmsg.fd_len]);
     return fd;
 }
 
@@ -106,11 +118,19 @@ fn supervise(io: std.Io, nfd: i32, deny: bool) !void {
 // Make mkdirat filter & return listener file descriptor
 fn installFilter() i32 {
     const mkdirat_nr: u32 = @intFromEnum(linux.SYS.mkdirat);
+    // Syscall numbers are per-ABI, so a filter compiled for one arch reads a
+    // different call under another. Reject anything that is not ours before
+    // trusting nr, otherwise a 32-bit call slips past under a number we match.
+    const arch_off = @offsetOf(SECCOMP.data, "arch");
+    const nr_off = @offsetOf(SECCOMP.data, "nr");
     const filter = [_]sock_filter{
-        .{ .code = BPF.LD | BPF.W | BPF.ABS, .jt = 0, .jf = 0, .k = 0 }, // A will be at seccomp_data.nr
+        .{ .code = BPF.LD | BPF.W | BPF.ABS, .jt = 0, .jf = 0, .k = arch_off },
+        .{ .code = BPF.JMP | BPF.JEQ | BPF.K, .jt = 1, .jf = 0, .k = AUDIT_ARCH },
+        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.KILL_PROCESS },
+        .{ .code = BPF.LD | BPF.W | BPF.ABS, .jt = 0, .jf = 0, .k = nr_off },
         .{ .code = BPF.JMP | BPF.JEQ | BPF.K, .jt = 0, .jf = 1, .k = mkdirat_nr },
-        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.USER_NOTIF},
-        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.ALLOW},
+        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.USER_NOTIF },
+        .{ .code = BPF.RET | BPF.K, .jt = 0, .jf = 0, .k = SECCOMP.RET.ALLOW },
     };
     const prog = sock_fprog{ .len = filter.len, .filter = &filter };
 
@@ -173,4 +193,19 @@ pub fn main(init: std.process.Init) !void {
 
     _ = linux.syscall4(.wait4, @bitCast(pid), 0, 0, 0);
     std.debug.print("[supervisor] DONE\n", .{});
+}
+
+test "AUDIT_ARCH matches the kernel's tag for this target" {
+    try std.testing.expectEqual(@as(u32, switch (builtin.cpu.arch) {
+        .x86_64 => 0xC000_003E, // AUDIT_ARCH_X86_64
+        .aarch64 => 0xC000_00B7, // AUDIT_ARCH_AARCH64
+        else => unreachable,
+    }), AUDIT_ARCH);
+}
+
+test "cmsg sizing matches CMSG_LEN/CMSG_SPACE for one fd" {
+    // What the C macros produce on a 64-bit target, where CMSG_ALIGN is 8.
+    try std.testing.expectEqual(@as(usize, 16), cmsg.data_off);
+    try std.testing.expectEqual(@as(usize, 20), cmsg.len_fd);
+    try std.testing.expectEqual(@as(usize, 24), cmsg.space_fd);
 }
