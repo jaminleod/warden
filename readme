@@ -26,6 +26,18 @@ Download your linux binary for your architecture at https://jaminleod.com/warden
 and run 'warden' for commands.
 
 --
+Build from source
+
+Source is targeted for the Zig 0.16 compiler.
+Releases can be found here: https://ziglang.org/download/
+
+Then run:
+
+    zig build-exe warden.zig -O ReleaseSafe
+
+Find out about Zig build modes (-O) here: https://zig.guide/build-system/build-modes/
+
+--
 Watchlist Model
 
 off watchlist = pass in-kernel, never seen
