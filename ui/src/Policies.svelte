@@ -182,13 +182,14 @@
     <footer class="modal-foot">
       {#if policies.original}
         {#if confirmDelete === policies.original}
-          <button class="btn btn--action deny" disabled={policies.busy}
+          <button class="btn btn--action deny is-armed" disabled={policies.busy}
                   onclick={() => { removePolicy(policies.original); confirmDelete = null; }}>
-            Confirm
+            Delete for good
           </button>
           <button class="link" onclick={() => (confirmDelete = null)}>cancel</button>
         {:else}
-          <button class="btn btn--action" onclick={() => (confirmDelete = policies.original)}>
+          <button class="btn btn--action deny"
+                  onclick={() => (confirmDelete = policies.original)}>
             Delete
           </button>
         {/if}

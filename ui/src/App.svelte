@@ -8,8 +8,8 @@
   import { policies, openPolicies, setPolicyTransport } from './lib/policies.svelte.js';
   import { startMock, mockVerdict, mockAnalyze, mockPolicyFetch } from './lib/mock.js';
   import {
-    SCOPES, describeHalt, pathUnreadable, sessionLabel, matchesQuery,
-    matchesScope, pendingCount, formatTs, formatDuration
+    describeHalt, pathUnreadable, sessionLabel, matchesQuery,
+    pendingCount, formatTs, formatDuration
   } from './lib/events.js';
 
   // The favicon is set from JS, not from index.html. Assets referenced in
@@ -44,7 +44,6 @@
   const SIDEBAR_MIN = 160;
   const SIDEBAR_MAX = 460;
 
-  let scope = $state('all');
   let query = $state('');
   let sidebarOpen = $state(true);
   let sidebarW = $state(248);
@@ -73,12 +72,34 @@
 
   const visible = $derived(
     halts
-      .filter((h) => matchesScope(h, scope) && matchesQuery(h, query))
+      .filter((h) => matchesQuery(h, query))
       .slice()
       .reverse()          // newest first: a frozen process is the live concern
   );
 
   const hidden = $derived(halts.length - visible.length);
+
+  /**
+   * The bottom strip. A failed action outranks a lost connection, because the
+   * operator just did that and is waiting on it. Neither is a toast: both
+   * describe a state that is still true, so it stays until it is not.
+   */
+  const banner = $derived.by(() => {
+    if (store.error) {
+      return { tone: 'bad', msg: store.error, hint: 'the call is still frozen' };
+    }
+    if (store.connection === 'retrying') {
+      return {
+        tone: 'warn',
+        msg: 'No connection to the daemon — retrying.',
+        hint: 'halts raised while it is down are replayed on reconnect'
+      };
+    }
+    if (store.connection === 'closed') {
+      return { tone: 'bad', msg: 'Disconnected from the daemon.', hint: null };
+    }
+    return null;
+  });
 
   /**
    * The halt in the dock. An explicit selection wins, so a resolved halt can
@@ -215,14 +236,6 @@
             aria-expanded={policies.open} onclick={openPolicies}>
       {@render icon('policy')}Policies
     </button>
-
-    <!-- Connected is the normal case and says nothing worth a badge. Only a
-         connection that is not carrying halts is worth the operator's eye. -->
-    {#if store.connection !== 'live'}
-      <span class="conn" data-state={store.connection}>
-        <span class="dot"></span>{store.connection}
-      </span>
-    {/if}
   </header>
 
   <div class="body">
@@ -260,10 +273,6 @@
 
     <main class="main">
       <div class="column">
-        {#if store.error}
-          <p class="notice warn">{store.error}</p>
-        {/if}
-
         {#if !session}
           <div class="pane">
             <p class="empty big">
@@ -274,21 +283,13 @@
         {:else}
           <section class="meta-head">
             <p class="cmd">{sessionLabel(session)}</p>
-            <ul class="facts">
-              {#if session.root_pid}<li>root pid <b>{session.root_pid}</b></li>{/if}
-              <li><b>{halts.length}</b> halt{halts.length === 1 ? '' : 's'}</li>
-              <li><b>{pendingCount(halts)}</b> frozen</li>
-            </ul>
+            {#if session.root_pid}
+              <ul class="facts"><li>root pid <b>{session.root_pid}</b></li></ul>
+            {/if}
           </section>
 
           <section class="pane">
             <div class="controls">
-              <div class="chips">
-                {#each SCOPES as s}
-                  <button class="btn" class:is-on={scope === s} aria-pressed={scope === s}
-                          onclick={() => (scope = s)}>{s}</button>
-                {/each}
-              </div>
               <input class="search" type="search" bind:value={query}
                      placeholder="filter syscalls, paths, reasons…" />
             </div>
@@ -434,6 +435,15 @@
       </div>
     </main>
   </div>
+
+  {#if banner}
+    <footer class="banner" data-tone={banner.tone} role="status">
+      <span class="dot"></span>
+      <span class="banner-msg">{banner.msg}</span>
+      {#if banner.hint}<span class="banner-hint">{banner.hint}</span>{/if}
+      <span class="spacer"></span>
+    </footer>
+  {/if}
 </div>
 
 <Policies {icon} />

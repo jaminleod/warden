@@ -95,13 +95,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .logo { width: 1.6rem; height: 1.6rem; border-radius: var(--radius); display: block; }
 .wordmark { margin: 0; font-size: var(--t-mark); font-weight: 600; letter-spacing: .04em; }
 .spacer { flex: 1; }
-.conn {
-  display: flex; align-items: center; gap: var(--s2);
-  font-size: var(--t-xs); color: var(--muted);
-}
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
-.conn[data-state="retrying"] .dot { background: var(--halt); }
-.conn[data-state="closed"]   .dot { background: var(--deny); }
 
 /* ---- sessions panel ---- */
 .sidebar {
@@ -169,12 +163,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .pane { flex: 1; }              /* pushes the dock to the bottom when quiet */
 
-.notice {
-  font-family: var(--sans); font-size: var(--t-sm); color: var(--deny);
-  background: var(--paper-2); border-left: 3px solid var(--deny);
-  padding: var(--s2) var(--s3); margin: 0 0 var(--s3);
-}
-
 /* ---- session header ---- */
 .cmd { font-size: var(--t-md); font-weight: 600; margin: 0 0 var(--s2); }
 .facts {
@@ -218,6 +206,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 .btn--action.allow:hover:not(:disabled)   { background: var(--allow); }
 .btn--action.halt:hover:not(:disabled)    { background: var(--halt); }
 .btn--action.analyze:hover:not(:disabled) { background: var(--ink); border-color: var(--ink); }
+.btn--action.deny.is-armed {
+  color: var(--paper); background: var(--deny); border-color: var(--deny);
+}
 
 .icon-btn {
   font: inherit; cursor: pointer; color: var(--muted);
@@ -236,7 +227,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 
 /* ---- controls ---- */
 .controls { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
-.chips { display: flex; gap: var(--s2); }
 .search {
   flex: 1; min-width: 11rem; font: inherit; font-size: var(--t-sm);
   padding: var(--s1) var(--s3); color: var(--ink); background: var(--paper);
@@ -456,6 +446,29 @@ body.resizing { cursor: col-resize; user-select: none; }
 .ok-line.dim { font-family: var(--sans); color: var(--muted); }
 .ok-detail { font-size: var(--t-xs); color: var(--muted); }
 
+/* ---- bottom banner ---- */
+.banner {
+  flex: none; z-index: 30;
+  display: flex; align-items: center; gap: var(--s2);
+  padding: var(--s2) var(--s4);
+  background: var(--paper-2); border-top: 2px solid var(--rule);
+}
+.banner-msg  { font-family: var(--sans); font-size: var(--t-sm); }
+/* The hint qualifies the message, so it sits with it rather than being flung
+   to the far edge of a wide window. */
+.banner-hint { font-family: var(--sans); font-size: var(--t-xs); color: var(--muted); }
+.banner-hint::before { content: "·"; margin-right: var(--s2); }
+
+.banner[data-tone="warn"] { border-top-color: var(--halt); color: var(--halt); }
+.banner[data-tone="warn"] .dot {
+  background: var(--halt);
+  /* Retrying is a thing still happening; a still dot would read as stopped. */
+  animation: pulse 1.4s ease-in-out infinite;
+}
+.banner[data-tone="bad"] { border-top-color: var(--deny); color: var(--deny); }
+.banner[data-tone="bad"] .dot { background: var(--deny); }
+@keyframes pulse { 50% { opacity: .25; } }
+
 /* ---- responsive ---- */
 @media (max-width: 760px) {
   .sidebar { position: absolute; z-index: 20; height: 100%; }
@@ -480,6 +493,8 @@ body.resizing { cursor: col-resize; user-select: none; }
   }
   .pol-name-row { flex-wrap: wrap; }
   .pol-name-input { flex: 1; width: auto; }
+  .banner { align-items: flex-start; flex-wrap: wrap; }
+  .banner-hint { display: none; }   /* the message is the part that matters */
   .err-hit { grid-template-columns: 4.5rem minmax(0, 1fr); }
   .err-path { grid-column: 2; }
   .err-msg { grid-column: 1 / -1; }
