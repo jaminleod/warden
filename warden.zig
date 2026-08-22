@@ -366,19 +366,68 @@ const Program = struct {
     }
 };
 
-/// Why a policy was refused, in terms the author can act on.
-const Fault = struct {
-    buf: [256]u8 = undefined,
+/// Where in the authored JSON a fault sits. The UI paints a message onto the
+/// row that caused it, so a location has to be a path into the document the
+/// author wrote, not prose inside the message. These are the shapes protocol
+/// names, and there are no others.
+const Loc = union(enum) {
+    /// A top-level key: "name", "describe", "watchlist".
+    field: []const u8,
+    /// A key on one entry: watchlist[3].syscall.
+    entry: struct { at: usize, field: []const u8 },
+    /// One rule: watchlist[3].rules[0].
+    rule: struct { at: usize, rule: usize },
+    /// One predicate: watchlist[3].rules[0].args[2].
+    pred: struct { at: usize, rule: usize, arg: usize },
+
+    fn render(l: Loc, buf: []u8) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        (switch (l) {
+            .field => |f| w.writeAll(f),
+            .entry => |e| w.print("watchlist[{d}].{s}", .{ e.at, e.field }),
+            .rule => |r| w.print("watchlist[{d}].rules[{d}]", .{ r.at, r.rule }),
+            .pred => |p| w.print("watchlist[{d}].rules[{d}].args[{d}]", .{ p.at, p.rule, p.arg }),
+        }) catch {};
+        return w.buffered();
+    }
+};
+
+/// Why a policy was refused, in terms the author can act on. Compilation
+/// records every problem it finds and keeps going, because an editor that
+/// surfaces one error per save makes fixing a watchlist a round trip per typo.
+/// A faulty entry is dropped rather than half-compiled, so the rest of the
+/// policy is still checked against a program that never runs.
+const Faults = struct {
+    /// Far past the point where a policy is worth reading back. Anything
+    /// beyond this is dropped, not reported as passing.
+    const capacity = 32;
+    const path_bytes = 64;
+    const message_bytes = 192;
+
+    paths: [capacity][path_bytes]u8 = undefined,
+    path_lens: [capacity]u8 = @splat(0),
+    messages: [capacity][message_bytes]u8 = undefined,
+    message_lens: [capacity]u8 = @splat(0),
     len: usize = 0,
 
-    fn msg(f: *const Fault) []const u8 {
-        return f.buf[0..f.len];
+    fn add(f: *Faults, loc: Loc, comptime fmt: []const u8, args: anytype) void {
+        if (f.len == capacity) return;
+        const i = f.len;
+        f.path_lens[i] = @intCast(loc.render(&f.paths[i]).len);
+        var w = std.Io.Writer.fixed(&f.messages[i]);
+        // A name out of the policy can be any length, so a message that does
+        // not fit is truncated at the boundary rather than lost.
+        w.print(fmt, args) catch {};
+        f.message_lens[i] = @intCast(w.buffered().len);
+        f.len += 1;
     }
 
-    fn set(f: *Fault, comptime fmt: []const u8, args: anytype) error{InvalidPolicy} {
-        const w = std.fmt.bufPrint(&f.buf, fmt, args) catch f.buf[0..f.buf.len];
-        f.len = w.len;
-        return error.InvalidPolicy;
+    fn path(f: *const Faults, i: usize) []const u8 {
+        return f.paths[i][0..f.path_lens[i]];
+    }
+
+    fn message(f: *const Faults, i: usize) []const u8 {
+        return f.messages[i][0..f.message_lens[i]];
     }
 };
 
@@ -401,169 +450,206 @@ fn opSuitsKind(kind: Kind, op: Op) bool {
 }
 
 /// An integer literal, or the name of a constant, as a scalar operand.
-fn scalarOperand(v: std.json.Value, f: *Fault) error{InvalidPolicy}!u64 {
+fn scalarOperand(v: std.json.Value, loc: Loc, f: *Faults) ?u64 {
     return switch (v) {
         .integer => |i| @bitCast(@as(i64, i)),
-        .string => |name| scalarByName(name) orelse
-            f.set("unknown constant \"{s}\"", .{name}),
-        else => f.set("expected an integer or a constant name", .{}),
+        .string => |name| scalarByName(name) orelse {
+            f.add(loc, "unknown constant \"{s}\"", .{name});
+            return null;
+        },
+        else => {
+            f.add(loc, "expected an integer or a constant name", .{});
+            return null;
+        },
     };
 }
 
-fn compile(gpa: std.mem.Allocator, policy: Policy, fault: *Fault) !Program {
+fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const watches = try a.alloc(Watch, policy.watchlist.len);
+    // Entries that fault are dropped, so what compiles is a prefix of this.
+    const room = try a.alloc(Watch, policy.watchlist.len);
+    var kept: usize = 0;
+
     for (policy.watchlist, 0..) |entry, ei| {
-        const nr = syscallNumber(entry.syscall) orelse {
-            if (nearestSyscall(entry.syscall)) |near| return fault.set(
-                "watchlist[{d}]: no syscall \"{s}\" on this target ({s}); did you mean \"{s}\"?",
-                .{ ei, entry.syscall, @tagName(builtin.cpu.arch), near },
+        const before = faults.len;
+
+        const nr = syscallNumber(entry.syscall);
+        if (nr == null) {
+            if (nearestSyscall(entry.syscall)) |near| faults.add(
+                .{ .entry = .{ .at = ei, .field = "syscall" } },
+                "no syscall \"{s}\" on this target ({s}); did you mean \"{s}\"?",
+                .{ entry.syscall, @tagName(builtin.cpu.arch), near },
+            ) else faults.add(
+                .{ .entry = .{ .at = ei, .field = "syscall" } },
+                "no syscall \"{s}\" on this target ({s})",
+                .{ entry.syscall, @tagName(builtin.cpu.arch) },
             );
-            return fault.set(
-                "watchlist[{d}]: no syscall \"{s}\" on this target ({s})",
-                .{ ei, entry.syscall, @tagName(builtin.cpu.arch) },
+        }
+
+        // Two entries for one call have no defined precedence, so refuse
+        // instead of picking one. Different names can land on the same number,
+        // so this compares what they resolve to, not how they are spelled.
+        if (nr) |want| for (policy.watchlist[0..ei], 0..) |prior, pi| {
+            if ((syscallNumber(prior.syscall) orelse continue) != want) continue;
+            faults.add(
+                .{ .entry = .{ .at = ei, .field = "syscall" } },
+                "\"{s}\" is already watched at watchlist[{d}] (as \"{s}\"); one entry per syscall",
+                .{ entry.syscall, pi, prior.syscall },
             );
+            break;
         };
 
         const rules = entry.rules orelse &[_]Rule{};
         // "no rules" means nothing matches, which under deny means nothing
         // ever halts: a watch that notifies on every call and always continues.
-        if (rules.len == 0 and entry.filter == .deny) return fault.set(
-            "watchlist[{d}] ({s}): \"filter\": \"deny\" with no rules never halts",
-            .{ ei, entry.syscall },
+        if (rules.len == 0 and entry.filter == .deny) faults.add(
+            .{ .entry = .{ .at = ei, .field = "filter" } },
+            "\"deny\" with no rules never halts",
+            .{},
         );
-        if (entry.rules != null and rules.len == 0) return fault.set(
-            "watchlist[{d}] ({s}): \"rules\": [] never matches; omit the key to halt every call",
-            .{ ei, entry.syscall },
+        if (entry.rules != null and rules.len == 0) faults.add(
+            .{ .entry = .{ .at = ei, .field = "rules" } },
+            "\"rules\": [] never matches; omit the key to halt every call",
+            .{},
         );
 
         const clauses = try a.alloc(Clause, rules.len);
         for (rules, 0..) |rule, ri| {
-            if (rule.args.len == 0) return fault.set(
-                "watchlist[{d}] ({s}) rule {d}: no predicates, which would match every call",
-                .{ ei, entry.syscall, ri },
-            );
+            if (rule.args.len == 0) {
+                faults.add(
+                    .{ .rule = .{ .at = ei, .rule = ri } },
+                    "no predicates, which would match every call",
+                    .{},
+                );
+                clauses[ri] = .{ .checks = &.{} };
+                continue;
+            }
 
             const checks = try a.alloc(Check, rule.args.len);
-            for (rule.args, 0..) |pred, pi| {
-                if (pred.arg > 5) return fault.set(
-                    "watchlist[{d}] ({s}) rule {d} arg {d}: index {d} is out of range, a syscall has args 0-5",
-                    .{ ei, entry.syscall, ri, pi, pred.arg },
-                );
-                if (!opSuitsKind(pred.kind, pred.op)) return fault.set(
-                    "watchlist[{d}] ({s}) rule {d} arg {d}: op \"{s}\" does not apply to kind \"{s}\"",
-                    .{ ei, entry.syscall, ri, pi, @tagName(pred.op), @tagName(pred.kind) },
-                );
+            var held: usize = 0;
+            pred: for (rule.args, 0..) |pred, pi| {
+                const loc: Loc = .{ .pred = .{ .at = ei, .rule = ri, .arg = pi } };
+
+                if (pred.arg > 5) {
+                    faults.add(loc, "index {d} is out of range, a syscall has args 0-5", .{pred.arg});
+                    continue;
+                }
+                if (!opSuitsKind(pred.kind, pred.op)) {
+                    faults.add(loc, "op \"{s}\" does not apply to kind \"{s}\"", .{
+                        @tagName(pred.op), @tagName(pred.kind),
+                    });
+                    continue;
+                }
 
                 const operand: Operand = switch (pred.kind) {
                     .scalar, .fd => blk: {
-                        if (pred.op != .in) break :blk .{ .int = try scalarOperand(pred.value, fault) };
+                        if (pred.op != .in)
+                            break :blk .{ .int = scalarOperand(pred.value, loc, faults) orelse continue };
                         const arr = switch (pred.value) {
                             .array => |arr| arr.items,
-                            else => return fault.set(
-                                "watchlist[{d}] ({s}) rule {d} arg {d}: \"in\" wants a list",
-                                .{ ei, entry.syscall, ri, pi },
-                            ),
+                            else => {
+                                faults.add(loc, "\"in\" wants a list", .{});
+                                continue;
+                            },
                         };
-                        if (arr.len == 0) return fault.set(
-                            "watchlist[{d}] ({s}) rule {d} arg {d}: \"in\" with an empty list never matches",
-                            .{ ei, entry.syscall, ri, pi },
-                        );
+                        if (arr.len == 0) {
+                            faults.add(loc, "\"in\" with an empty list never matches", .{});
+                            continue;
+                        }
                         const ints = try a.alloc(u64, arr.len);
-                        for (arr, 0..) |item, k| ints[k] = try scalarOperand(item, fault);
+                        for (arr, 0..) |item, k|
+                            ints[k] = scalarOperand(item, loc, faults) orelse continue :pred;
                         break :blk .{ .ints = ints };
                     },
                     .flags => blk: {
                         const arr = switch (pred.value) {
                             .array => |arr| arr.items,
-                            else => return fault.set(
-                                "watchlist[{d}] ({s}) rule {d} arg {d}: flags wants a list of flag names",
-                                .{ ei, entry.syscall, ri, pi },
-                            ),
+                            else => {
+                                faults.add(loc, "flags wants a list of flag names", .{});
+                                continue;
+                            },
                         };
-                        if (arr.len == 0) return fault.set(
-                            "watchlist[{d}] ({s}) rule {d} arg {d}: empty flag list",
-                            .{ ei, entry.syscall, ri, pi },
-                        );
+                        if (arr.len == 0) {
+                            faults.add(loc, "empty flag list", .{});
+                            continue;
+                        }
                         const names = try a.alloc(Flag, arr.len);
                         for (arr, 0..) |item, k| {
                             const name = switch (item) {
                                 .string => |t| t,
-                                else => return fault.set(
-                                    "watchlist[{d}] ({s}) rule {d} arg {d}: flag names must be strings",
-                                    .{ ei, entry.syscall, ri, pi },
-                                ),
+                                else => {
+                                    faults.add(loc, "flag names must be strings", .{});
+                                    continue :pred;
+                                },
                             };
-                            names[k] = flagByName(name) orelse return fault.set(
-                                "watchlist[{d}] ({s}) rule {d} arg {d}: unknown flag \"{s}\"",
-                                .{ ei, entry.syscall, ri, pi, name },
-                            );
+                            names[k] = flagByName(name) orelse {
+                                faults.add(loc, "unknown flag \"{s}\"", .{name});
+                                continue :pred;
+                            };
                         }
                         break :blk .{ .flags = names };
                     },
                     .path => blk: {
                         const text = switch (pred.value) {
                             .string => |t| t,
-                            else => return fault.set(
-                                "watchlist[{d}] ({s}) rule {d} arg {d}: path wants a string",
-                                .{ ei, entry.syscall, ri, pi },
-                            ),
+                            else => {
+                                faults.add(loc, "path wants a string", .{});
+                                continue;
+                            },
                         };
-                        if (text.len == 0) return fault.set(
-                            "watchlist[{d}] ({s}) rule {d} arg {d}: empty path",
-                            .{ ei, entry.syscall, ri, pi },
-                        );
+                        if (text.len == 0) {
+                            faults.add(loc, "empty path", .{});
+                            continue;
+                        }
                         // A relative operand cannot be compared against the
                         // absolute path the daemon resolves, so it would never
                         // match. Refuse rather than silently never fire.
-                        if ((pred.op == .under or pred.op == .not_under) and text[0] != '/')
-                            return fault.set(
-                                "watchlist[{d}] ({s}) rule {d} arg {d}: \"{s}\" must be absolute for \"{s}\"",
-                                .{ ei, entry.syscall, ri, pi, text, @tagName(pred.op) },
-                            );
+                        if ((pred.op == .under or pred.op == .not_under) and text[0] != '/') {
+                            faults.add(loc, "\"{s}\" must be absolute for \"{s}\"", .{ text, @tagName(pred.op) });
+                            continue;
+                        }
                         break :blk .{ .text = try a.dupe(u8, text) };
                     },
                 };
 
-                checks[pi] = .{
+                checks[held] = .{
                     .arg = @intCast(pred.arg),
                     .kind = pred.kind,
                     .op = pred.op,
                     .operand = operand,
                 };
+                held += 1;
             }
-            clauses[ri] = .{ .checks = checks };
+            clauses[ri] = .{ .checks = checks[0..held] };
         }
 
-        watches[ei] = .{
-            .nr = nr,
+        // A faulty entry is dropped whole. Installing part of one would watch
+        // a call under a rule the author did not write.
+        if (faults.len != before) continue;
+
+        room[kept] = .{
+            .nr = nr.?,
             .syscall = try a.dupe(u8, entry.syscall),
             .filter = entry.filter,
             .reason = if (entry.reason) |r| try a.dupe(u8, r) else null,
             .clauses = clauses,
         };
+        kept += 1;
     }
 
+    if (faults.len != 0) return error.InvalidPolicy;
+
+    const watches = room[0..kept];
     std.mem.sort(Watch, watches, {}, struct {
         fn lt(_: void, x: Watch, y: Watch) bool {
             return x.nr < y.nr;
         }
     }.lt);
-
-    // After sorting, duplicates are adjacent. Two entries for one call have no
-    // defined precedence, so refuse instead of picking one. (An empty
-    // watchlist is a legitimate policy: watch nothing, pass everything.)
-    for (watches[@min(1, watches.len)..], @min(1, watches.len)..) |w, i| {
-        if (w.nr == watches[i - 1].nr) return fault.set(
-            "\"{s}\" is watched twice (also as \"{s}\"); one entry per syscall",
-            .{ w.syscall, watches[i - 1].syscall },
-        );
-    }
 
     return .{
         .arena = arena,
@@ -1307,9 +1393,10 @@ const probe_policy =
 fn probeProgram(gpa: std.mem.Allocator, who: []const u8) !Program {
     var parsed = try parsePolicy(gpa, probe_policy, null);
     defer parsed.deinit();
-    var fault: Fault = .{};
-    return compile(gpa, parsed.value, &fault) catch |e| {
-        std.debug.print("[{s}] policy: {s}\n", .{ who, fault.msg() });
+    var faults: Faults = .{};
+    return compile(gpa, parsed.value, &faults) catch |e| {
+        for (0..faults.len) |i|
+            std.debug.print("[{s}] policy: {s}: {s}\n", .{ who, faults.path(i), faults.message(i) });
         return e;
     };
 }
@@ -1561,24 +1648,29 @@ fn oneEntry(comptime entry: []const u8) []const u8 {
     return "{\"describe\":\"d\",\"watchlist\":[" ++ entry ++ "]}";
 }
 
+/// The policy is refused, and some fault says `needle`. Which fault it is does
+/// not matter here; the one-pass test below is where the paths are the point.
 fn expectFault(src: []const u8, needle: []const u8) !void {
     const gpa = std.testing.allocator;
     var parsed = try parsePolicy(gpa, src, null);
     defer parsed.deinit();
-    var fault: Fault = .{};
-    try std.testing.expectError(error.InvalidPolicy, compile(gpa, parsed.value, &fault));
-    std.testing.expect(std.mem.indexOf(u8, fault.msg(), needle) != null) catch |e| {
-        std.debug.print("\n  fault: {s}\n  wanted substring: {s}\n", .{ fault.msg(), needle });
-        return e;
-    };
+    var faults: Faults = .{};
+    try std.testing.expectError(error.InvalidPolicy, compile(gpa, parsed.value, &faults));
+    for (0..faults.len) |i| {
+        if (std.mem.indexOf(u8, faults.message(i), needle) != null) return;
+    }
+    std.debug.print("\n  wanted a fault containing: {s}\n", .{needle});
+    for (0..faults.len) |i|
+        std.debug.print("  got: {s}: {s}\n", .{ faults.path(i), faults.message(i) });
+    return error.TestExpectedFault;
 }
 
 test "compiles the readme example" {
     const gpa = std.testing.allocator;
     var parsed = try parsePolicy(gpa, example_policy, null);
     defer parsed.deinit();
-    var fault: Fault = .{};
-    const prog = try compile(gpa, parsed.value, &fault);
+    var faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &faults);
     defer prog.deinit();
 
     try std.testing.expectEqual(@as(usize, 3), prog.watches.len);
@@ -1609,11 +1701,11 @@ test "compiles the readme example" {
 
 test "the program owns its strings" {
     const gpa = std.testing.allocator;
-    var fault: Fault = .{};
+    var faults: Faults = .{};
     const prog = blk: {
         var parsed = try parsePolicy(gpa, example_policy, null);
         defer parsed.deinit(); // policy text is gone before the program is used
-        break :blk try compile(gpa, parsed.value, &fault);
+        break :blk try compile(gpa, parsed.value, &faults);
     };
     defer prog.deinit();
     try std.testing.expectEqualStrings("openat", prog.find(@intFromEnum(linux.SYS.openat)).?.syscall);
@@ -1677,8 +1769,42 @@ test "policies that cannot mean what they say are refused" {
         "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}," ++
             "{\"syscall\":\"openat\",\"filter\":\"deny\",\"rules\":[{\"args\":" ++
             "[{\"arg\":0,\"kind\":\"scalar\",\"op\":\"eq\",\"value\":1}]}]}]}",
-        "watched twice",
+        "already watched at watchlist[0]",
     );
+}
+
+test "every fault in one pass, each addressed to the field that caused it" {
+    const gpa = std.testing.allocator;
+    // Four separate mistakes across three entries, one of them in an entry
+    // that also failed to resolve: an author fixing these should see all four
+    // on one save, and the UI should be able to paint each onto its own row.
+    const src =
+        \\{"describe":"d","watchlist":[
+        \\  {"syscall":"conect"},
+        \\  {"syscall":"openat","rules":[{"args":[
+        \\    {"arg":1,"kind":"path","op":"under","value":"var/log"},
+        \\    {"arg":2,"kind":"flags","op":"has_any","value":["O_NOPE"]}
+        \\  ]}]},
+        \\  {"syscall":"execve","filter":"deny"}
+        \\]}
+    ;
+    var parsed = try parsePolicy(gpa, src, null);
+    defer parsed.deinit();
+    var faults: Faults = .{};
+    try std.testing.expectError(error.InvalidPolicy, compile(gpa, parsed.value, &faults));
+
+    const want = [_][]const u8{
+        "watchlist[0].syscall",
+        "watchlist[1].rules[0].args[0]",
+        "watchlist[1].rules[0].args[1]",
+        "watchlist[2].filter",
+    };
+    try std.testing.expectEqual(want.len, faults.len);
+    for (want, 0..) |path, i| try std.testing.expectEqualStrings(path, faults.path(i));
+
+    // The location is the path, so it is not repeated in the prose.
+    for (0..faults.len) |i|
+        try std.testing.expect(std.mem.indexOf(u8, faults.message(i), "watchlist[1]") == null);
 }
 
 test "named constants and negative literals resolve as operands" {
@@ -1692,8 +1818,8 @@ test "named constants and negative literals resolve as operands" {
     );
     var parsed = try parsePolicy(gpa, src, null);
     defer parsed.deinit();
-    var fault: Fault = .{};
-    const prog = try compile(gpa, parsed.value, &fault);
+    var faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &faults);
     defer prog.deinit();
 
     const checks = prog.watches[0].clauses[0].checks;
@@ -1800,8 +1926,8 @@ fn buildFilter(gpa: std.mem.Allocator, names: []const []const u8) !struct { Prog
     var buf: [16384]u8 = undefined;
     var parsed = try parsePolicy(gpa, policyWatching(&buf, names), null);
     defer parsed.deinit();
-    var fault: Fault = .{};
-    const prog = try compile(gpa, parsed.value, &fault);
+    var faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &faults);
     errdefer prog.deinit();
     return .{ prog, try assemble(gpa, prog) };
 }
@@ -1964,8 +2090,8 @@ test "verdicts, including calls that could not be decided" {
     const gpa = std.testing.allocator;
     var parsed = try parsePolicy(gpa, example_policy, null);
     defer parsed.deinit();
-    var fault: Fault = .{};
-    const prog = try compile(gpa, parsed.value, &fault);
+    var faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &faults);
     defer prog.deinit();
 
     const openat = prog.find(@intFromEnum(linux.SYS.openat)).?;
