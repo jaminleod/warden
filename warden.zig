@@ -428,6 +428,12 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, fault: *Fault) !Program {
         };
 
         const rules = entry.rules orelse &[_]Rule{};
+        // "no rules" means nothing matches, which under deny means nothing
+        // ever halts: a watch that notifies on every call and always continues.
+        if (rules.len == 0 and entry.filter == .deny) return fault.set(
+            "watchlist[{d}] ({s}): \"filter\": \"deny\" with no rules never halts",
+            .{ ei, entry.syscall },
+        );
         if (entry.rules != null and rules.len == 0) return fault.set(
             "watchlist[{d}] ({s}): \"rules\": [] never matches; omit the key to halt every call",
             .{ ei, entry.syscall },
@@ -561,6 +567,201 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, fault: *Fault) !Program {
         .describe = try a.dupe(u8, policy.describe),
         .watches = watches,
     };
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+//
+// Whether a call matches an entry. Everything here is arithmetic and string
+// work over values already resolved: scalars come straight off the notify,
+// paths are read from the target's memory by the caller, because cBPF cannot
+// follow a pointer and the filter has no way to.
+
+/// A predicate can fail to be answerable: a path argument the daemon could not
+/// read is neither a match nor a miss. Keeping that distinct from `no` is what
+/// stops an unreadable path from being silently treated as "did not match",
+/// which under filter: deny would mean continue.
+const Match = enum { yes, no, unknown };
+
+const Verdict = enum { cont, halt };
+
+/// What the daemon knows about a frozen call. Path arguments are resolved by
+/// the caller; a null path means it could not be read.
+const CallView = struct {
+    args: [6]u64,
+    paths: [6]?[]const u8 = @splat(null),
+};
+
+fn argsOf(d: SECCOMP.data) [6]u64 {
+    return .{ d.arg0, d.arg1, d.arg2, d.arg3, d.arg4, d.arg5 };
+}
+
+fn scalarHolds(op: Op, arg: u64, operand: Operand) bool {
+    return switch (op) {
+        .eq => arg == operand.int,
+        .ne => arg != operand.int,
+        .lt => arg < operand.int,
+        .le => arg <= operand.int,
+        .gt => arg > operand.int,
+        .ge => arg >= operand.int,
+        .in => for (operand.ints) |v| {
+            if (arg == v) break true;
+        } else false,
+        else => unreachable, // validation rejected this pairing
+    };
+}
+
+fn flagsHold(op: Op, arg: u64, flags: []const Flag) bool {
+    return switch (op) {
+        .has_all => for (flags) |f| {
+            if (!f.holds(arg)) break false;
+        } else true,
+        .has_any => for (flags) |f| {
+            if (f.holds(arg)) break true;
+        } else false,
+        .has_none => for (flags) |f| {
+            if (f.holds(arg)) break false;
+        } else true,
+        else => unreachable,
+    };
+}
+
+/// Lexical normalisation: collapse repeated slashes, drop ".", and pop on
+/// "..". Without this "/var/log/../../etc/shadow" is textually under /var/log
+/// and every path rule is one traversal away from meaningless.
+///
+/// Lexical only. Symlinks are not resolved, and cannot be safely: the target
+/// can swap one between our check and the kernel's use of the path.
+fn normalizePath(buf: []u8, path: []const u8) []const u8 {
+    const absolute = path.len > 0 and path[0] == '/';
+    var w: usize = 0;
+    // Byte offsets in buf where each kept segment starts, for popping.
+    var starts: [128]usize = undefined;
+    var depth: usize = 0;
+
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (depth > 0) {
+                depth -= 1;
+                w = starts[depth];
+                continue;
+            }
+            // Above the root is still the root; for a relative path ".." is
+            // meaningful and has to be kept.
+            if (absolute) continue;
+        }
+        if (depth == starts.len) return path; // absurdly deep, compare raw
+        starts[depth] = w;
+        depth += 1;
+        if (w != 0 or absolute) {
+            buf[w] = '/';
+            w += 1;
+        }
+        @memcpy(buf[w..][0..seg.len], seg);
+        w += seg.len;
+    }
+    if (w == 0) return if (absolute) "/" else ".";
+    return buf[0..w];
+}
+
+/// Shell-style glob. `*` and `?` do not cross a path separator, so
+/// "/var/log/*" does not reach into a subdirectory; `under` is how you say
+/// that deliberately.
+fn globMatches(pattern: []const u8, text: []const u8) bool {
+    if (pattern.len == 0) return text.len == 0;
+    switch (pattern[0]) {
+        '*' => {
+            var i: usize = 0;
+            while (true) {
+                if (globMatches(pattern[1..], text[i..])) return true;
+                if (i == text.len or text[i] == '/') return false;
+                i += 1;
+            }
+        },
+        '?' => {
+            if (text.len == 0 or text[0] == '/') return false;
+            return globMatches(pattern[1..], text[1..]);
+        },
+        else => {
+            if (text.len == 0 or text[0] != pattern[0]) return false;
+            return globMatches(pattern[1..], text[1..]);
+        },
+    }
+}
+
+/// Is `path` at or below directory `dir`? A plain prefix test would put
+/// /var/logger under /var/log, so the character after the prefix has to be a
+/// separator or the end.
+fn isUnder(path: []const u8, dir: []const u8) bool {
+    const d = if (dir.len > 1 and dir[dir.len - 1] == '/') dir[0 .. dir.len - 1] else dir;
+    if (!std.mem.startsWith(u8, path, d)) return false;
+    if (path.len == d.len) return true;
+    if (std.mem.eql(u8, d, "/")) return true;
+    return path[d.len] == '/';
+}
+
+fn pathHolds(op: Op, raw: []const u8, operand: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = if (raw.len <= buf.len) normalizePath(&buf, raw) else raw;
+    return switch (op) {
+        .eq => std.mem.eql(u8, path, operand),
+        .prefix => std.mem.startsWith(u8, path, operand),
+        .glob => globMatches(operand, path),
+        .under => isUnder(path, operand),
+        .not_under => !isUnder(path, operand),
+        else => unreachable,
+    };
+}
+
+fn checkHolds(c: Check, view: CallView) Match {
+    return switch (c.kind) {
+        .scalar, .fd => if (scalarHolds(c.op, view.args[c.arg], c.operand)) .yes else .no,
+        .flags => if (flagsHold(c.op, view.args[c.arg], c.operand.flags)) .yes else .no,
+        .path => {
+            const p = view.paths[c.arg] orelse return .unknown;
+            return if (pathHolds(c.op, p, c.operand.text)) .yes else .no;
+        },
+    };
+}
+
+/// A clause holds when every check in it holds.
+fn clauseHolds(cl: Clause, view: CallView) Match {
+    var result: Match = .yes;
+    for (cl.checks) |c| switch (checkHolds(c, view)) {
+        .no => return .no, // a definite miss settles it, unknowns or not
+        .unknown => result = .unknown,
+        .yes => {},
+    };
+    return result;
+}
+
+/// An entry matches when any clause holds.
+fn entryMatches(w: Watch, view: CallView) Match {
+    var result: Match = .no;
+    for (w.clauses) |cl| switch (clauseHolds(cl, view)) {
+        .yes => return .yes, // a definite match settles it
+        .unknown => result = .unknown,
+        .no => {},
+    };
+    return result;
+}
+
+/// filter: allow means matched calls continue and everything else halts;
+/// filter: deny is the mirror. A call we could not decide always halts, under
+/// either, because the alternative is passing a call nobody judged.
+fn verdictFor(w: Watch, m: Match) Verdict {
+    if (m == .unknown) return .halt;
+    const matched = m == .yes;
+    return switch (w.filter) {
+        .allow => if (matched) .cont else .halt,
+        .deny => if (matched) .halt else .cont,
+    };
+}
+
+fn decide(w: Watch, view: CallView) Verdict {
+    return verdictFor(w, entryMatches(w, view));
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,7 +1299,9 @@ test "policies that cannot mean what they say are refused" {
 
     // Two entries for one call have no defined precedence.
     try expectFault(
-        "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"},{\"syscall\":\"openat\",\"filter\":\"deny\"}]}",
+        "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}," ++
+            "{\"syscall\":\"openat\",\"filter\":\"deny\",\"rules\":[{\"args\":" ++
+            "[{\"arg\":0,\"kind\":\"scalar\",\"op\":\"eq\",\"value\":1}]}]}]}",
         "watched twice",
     );
 }
@@ -1322,4 +1525,95 @@ test "the whole syscall table compiles and stays correct" {
         // Only MAXINSNS can turn it down now; the 8-bit jump ceiling is gone.
         try std.testing.expectEqual(error.WatchlistTooLarge, e);
     }
+}
+
+fn viewOf(args: [6]u64, path: ?[]const u8) CallView {
+    var v = CallView{ .args = args };
+    v.paths[1] = path;
+    return v;
+}
+
+test "path predicates hold at the boundary and after traversal" {
+    // The prefix bug: /var/logger is not under /var/log.
+    try std.testing.expect(pathHolds(.under, "/var/log/syslog", "/var/log"));
+    try std.testing.expect(pathHolds(.under, "/var/log", "/var/log"));
+    try std.testing.expect(!pathHolds(.under, "/var/logger/x", "/var/log"));
+
+    // Traversal, which is the whole reason paths are normalised first.
+    try std.testing.expect(!pathHolds(.under, "/var/log/../../etc/shadow", "/var/log"));
+    try std.testing.expect(pathHolds(.under, "/var/log/../log/syslog", "/var/log"));
+    try std.testing.expect(!pathHolds(.not_under, "/var/log/./a//b", "/var/log"));
+
+    // eq compares the normalised path, so these are the same file.
+    try std.testing.expect(pathHolds(.eq, "/usr//bin/./gzip", "/usr/bin/gzip"));
+
+    // glob does not cross a separator; under is how you say "and below".
+    try std.testing.expect(pathHolds(.glob, "/var/log/syslog.1", "/var/log/*"));
+    try std.testing.expect(!pathHolds(.glob, "/var/log/nginx/access", "/var/log/*"));
+    try std.testing.expect(pathHolds(.glob, "/var/log/a.log", "/var/log/*.log"));
+}
+
+test "normalizePath" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/a/b", normalizePath(&buf, "/a//b/"));
+    try std.testing.expectEqualStrings("/a", normalizePath(&buf, "/a/b/.."));
+    try std.testing.expectEqualStrings("/", normalizePath(&buf, "/.."));
+    try std.testing.expectEqualStrings("/etc", normalizePath(&buf, "/a/../../etc"));
+    try std.testing.expectEqualStrings("../x", normalizePath(&buf, "../x"));
+}
+
+test "scalar and flag predicates" {
+    const wronly_append: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY, .APPEND = true }));
+    const rdonly: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .RDONLY }));
+
+    const wr = flagByName("O_WRONLY").?;
+    const ap = flagByName("O_APPEND").?;
+    const tr = flagByName("O_TRUNC").?;
+
+    try std.testing.expect(flagsHold(.has_all, wronly_append, &.{ wr, ap }));
+    try std.testing.expect(!flagsHold(.has_all, wronly_append, &.{ wr, tr }));
+    try std.testing.expect(flagsHold(.has_any, wronly_append, &.{ tr, ap }));
+    try std.testing.expect(flagsHold(.has_none, wronly_append, &.{tr}));
+    // O_RDONLY is zero, so this only works because flags carry a mask.
+    try std.testing.expect(flagsHold(.has_all, rdonly, &.{flagByName("O_RDONLY").?}));
+    try std.testing.expect(!flagsHold(.has_all, wronly_append, &.{flagByName("O_RDONLY").?}));
+
+    try std.testing.expect(scalarHolds(.eq, 2, .{ .int = 2 }));
+    try std.testing.expect(scalarHolds(.in, 3, .{ .ints = &.{ 1, 3, 5 } }));
+    try std.testing.expect(!scalarHolds(.in, 4, .{ .ints = &.{ 1, 3, 5 } }));
+    // AT_FDCWD survives the round trip as an unsigned slot.
+    try std.testing.expect(scalarHolds(.eq, @bitCast(@as(i64, -100)), .{ .int = @bitCast(@as(i64, -100)) }));
+}
+
+test "verdicts, including calls that could not be decided" {
+    const gpa = std.testing.allocator;
+    var parsed = try parsePolicy(gpa, example_policy, null);
+    defer parsed.deinit();
+    var fault: Fault = .{};
+    const prog = try compile(gpa, parsed.value, &fault);
+    defer prog.deinit();
+
+    const openat = prog.find(@intFromEnum(linux.SYS.openat)).?;
+    const wronly: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY }));
+    const rdonly: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .RDONLY }));
+
+    // filter: allow -> a matching call continues, anything else halts.
+    try std.testing.expectEqual(Verdict.cont, decide(openat.*, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/var/log/syslog")));
+    try std.testing.expectEqual(Verdict.halt, decide(openat.*, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/etc/shadow")));
+    try std.testing.expectEqual(Verdict.halt, decide(openat.*, viewOf(.{ 0, 0, rdonly, 0, 0, 0 }, "/var/log/syslog")));
+
+    // An unreadable path halts under either filter. Treating it as "did not
+    // match" would let a deny entry continue a call nobody ever judged.
+    try std.testing.expectEqual(Verdict.halt, decide(openat.*, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, null)));
+
+    var denying = openat.*;
+    denying.filter = .deny;
+    try std.testing.expectEqual(Verdict.halt, decide(denying, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/var/log/syslog")));
+    try std.testing.expectEqual(Verdict.cont, decide(denying, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/etc/shadow")));
+    try std.testing.expectEqual(Verdict.halt, decide(denying, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, null)));
+
+    // No rules: every occurrence halts.
+    try std.testing.expectEqual(Verdict.halt, decide(prog.find(@intFromEnum(linux.SYS.connect)).?.*, viewOf(@splat(0), null)));
+
+    try expectFault(oneEntry("{\"syscall\":\"connect\",\"filter\":\"deny\"}"), "never halts");
 }
