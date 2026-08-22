@@ -1,0 +1,275 @@
+--
+NOTE !!!
+
+This readme is for technical details; for user details, please refer to
+https://jaminleod.com/warden
+
+--
+Overview
+
+Warden is a syscall-level supervisor for untrusted processes. It runs a target
+inside a cgroup and surfaces the calls that matter (what it runs, what it opens,
+where it connects) through seccomp user notification. Watched calls freeze
+mid-syscall and defer to a human; everything else passes in-kernel. An AI can
+advise on a halted call, in context, but holds no authority over the decision.
+
+Warden enforces at the syscall boundary, the one interface a process cannot
+avoid. It does not trust the target to route through it, unlike a proxy, which
+only sees the traffic it is placed in front of: a subprocess opening its own
+socket, a package postinstall script, or code reading a payload from a file all
+cross the wall Warden watches, cooperating or not.
+
+--
+Usage
+
+Download your linux binary for your architecture at https://jaminleod.com/warden/download
+and run 'warden' for commands.
+
+--
+Watchlist Model
+
+off watchlist = pass in-kernel, never seen
+on watchlist  = notify: freeze the call and decide
+
+A watched call resolves by policy: continue, or halt. A halt freezes the process
+and defers to the user who allows or denies; a denial injects an error, no
+execution. There is no separate blocklist. Known-bad is not pre-denied in the
+filter, it is surfaced and judged in context, because reasoning over the call is
+the whole point.
+
+A halted call is frozen mid-syscall in the kernel. Full process state is intact
+and the thread sits in interruptible sleep, no CPU, until the verdict arrives.
+There is no time limit, so a human can take as long as needed. On verdict the call
+continues, returns an injected error, or returns a supplied value. Note it only
+halts the calling thread; in a multithreaded target the other threads will
+continue running.
+
+The watchlist is the security-relevant set: watch what matters (exec, open,
+connect, socket, ptrace, and their families), pass the rest. Any syscall may be
+watched with full argument rules.
+
+--
+cBPF & seccomp
+
+The watchlist is a cBPF seccomp filter (see below for resources on cBPF & seccomp).
+seccomp only accepts cBPF so the filter decides per syscall number: pass in-kernel
+(near native) or notify.
+
+A notified call freezes the thread and round-trips to the daemon, which is where
+policy runs and where the UI feed comes from. The round-trip is much slower (ms vs
+us) so only the watchlist notifies and everything else passes. Watching a hot call
+(like read or futex) would stall the target.
+
+--
+Verdict
+
+A halt presents the frozen call and its session context. The operator picks one
+action explicitly: deny, allow, or analyze.
+
+The AI is not consulted by default. The call's contents do not leave for the
+endpoint until Analyze is chosen, the same way sending argument contents is
+explicit. Analyze returns advice but the human still makes the final decision.
+
+Verdicts are issued through the UI, because concurrent sessions make a single
+terminal prompt ambiguous (but we could consider commands to the daemon later).
+
+--
+User & AI context
+
+The session log is the context. Every watched call, with its verdict and any
+human or AI reasoning, is recorded in order. When a call halts, the human and
+(if asked) the AI see every prior watched call in the session before deciding,
+so "is this suspicious given what this process already did" is answered from
+real history, not a single call in isolation.
+
+For the AI, the analyze request carries the whole session so far plus the policy
+describe and the matched entry's reason.
+
+Later for large analyzing a running window or summary would help.
+
+--
+Architecture
+
+- Supervisor (daemon): cgroup setup and the seccomp user-notification handler.
+  Evaluates policy against watched calls, surfaces halts with prior session
+  context, records the session log, replies continue/deny to the notify fd.
+
+- Transport: Events stream to the UI over SSE (chunked, buffered) via htz.zig.
+  Every frame carries session_id; one stream, demuxed into per-session tabs.
+  Decisions and AI requests come back as POST.
+
+- UI: Single-page frontend in svelte embedded directly into the binary. Live
+  filterable feed of watched calls, per-session tabs, a halt modal with
+  allow/deny/analyze showing the session's prior calls, and (possibly) a session
+  debrief. Talks to the AI ONLY through the supervisor.
+
+- AI: One outbound request per halt, only when the operator selects Analyze
+  (never automatic). OpenAI chat-completions shape, to a configurable endpoint.
+  Short timeout, fails open to the human.
+
+--
+Policy
+
+JSON file with two parts:
+
+    describe   — plain-English statement of what the program should and should
+                 not do. Fed to the AI as context; read by the model, not parsed.
+    watchlist  — the syscalls Warden surfaces, and the policy for each.
+
+Everything not on the watchlist passes in-kernel and is never seen. Everything on
+the watchlist notifies: the call freezes and Warden decides continue or halt.
+There is no blocklist. A denial is a verdict on a halt, not a category.
+
+A watchlist entry is a syscall, plus an optional mode, reason, and rules:
+
+    syscall — the watched call. On its own (no rules) every occurrence halts.
+    filter  — what a rule match means:
+                allow (default) : Matched calls continue, unmatched halt.
+                deny            : Matched calls halt, unmatched continue.
+    reason  — optional note on why this is watched. Passed to the AI with
+              describe when a call from this entry surfaces.
+    rules   — optional list of predicate sets. A call matches the entry if it
+              matches any rule (OR); within a rule all predicates hold (AND).
+
+A predicate reads one register slot and tests it:
+    arg   — argument index 0-5, exactly as the kernel passes it (data.args[n]).
+    kind  — how to read the raw u64 slot: scalar | flags | path | fd.
+    op    — the test, grouped by kind:
+                scalar/fd : eq | ne | lt | le | gt | ge | in
+                flags     : has_all | has_any | has_none
+                path      : eq | prefix | glob | under | not_under
+    value — the operand: an int, a list of flag names, or a string, per kind.
+
+Read a predicate like a sentence:
+    read arg N as a KIND, apply OP, compare to VALUE.
+
+Scalar predicates (flags, fd, mode, numeric args) can be tested in the filter.
+Path and address predicates dereference the target's memory, which the filter
+cannot do, so they are tested in the daemon (cBPF cannot follow pointers).
+
+Example:
+
+    {
+      "describe": "Rotates logs. Only touches files under /var/log, execs only
+                   the toolchain, opens no sockets.",
+      "watchlist": [
+        {
+          "syscall": "openat",
+          "filter": "allow",
+          "reason": "log files only",
+          "rules": [
+            { "args": [
+                { "arg": 1, "kind": "path",  "op": "under",   "value": "/var/log" },
+                { "arg": 2, "kind": "flags", "op": "has_any", "value": ["O_WRONLY", "O_APPEND"] }
+            ] }
+          ]
+        },
+        {
+          "syscall": "execve",
+          "filter": "allow",
+          "reason": "only the rotation toolchain should exec",
+          "rules": [
+            { "args": [ { "arg": 0, "kind": "path", "op": "eq", "value": "/usr/bin/gzip" } ] }
+          ]
+        },
+        { "syscall": "connect", "reason": "no network expected" }
+      ]
+    }
+
+openat under /var/log continues and any other openat halts; execve of gzip
+continues and any other exec halts; every connect halts, since the program should
+make none. A capability can span a syscall family, so watch the family, not one
+name: execve without execveat leaves a gap.
+
+Policies are authored externally: append this spec to any capable model and
+describe the program, or write it yourself :) Warden just defines the format.
+Policies are stored in the daemon, addressed by name (see Attachment Model).
+
+--
+Attachment model
+
+'warden start' runs the supervisor daemon: it owns policies, the verdict loop,
+the CLI log, and the UI, and listens on a unix socket ($XDG_RUNTIME_DIR/warden.sock).
+
+'warden run <policy> <cmd>' connects to the daemon socket. If no daemon is
+listening, it exits non-zero. The daemon is the only supervisor.
+
+The launcher sets NO_NEW_PRIVS, installs the seccomp filter, and hands the
+resulting notify fd to the daemon over SCM_RIGHTS with a HELLO frame (argv, cwd,
+root pid, policy name). The daemon replies with a session id and begins governing;
+the launcher then execs <cmd> and is otherwise disposable.
+
+A filter is self-installed and inherited only forward across fork/exec, so the
+launcher must be the target's exec-time ancestor. It cannot attach to an
+already-running foreign pid. Everything persistent (log, verdicts, UI) lives in
+the daemon, decoupled from the launcher.
+
+A session is identified by its notify fd, not a pid. A target may fork an
+arbitrary descendant tree; every watched call arrives on the one listener fd, so
+a session (and its UI tab) stays singular. Each event carries the triggering pid.
+
+The notify fd and control socket are CLOEXEC before exec. A target that
+inherited its own listener fd could answer its own notifications, which is an
+escape; closing them on exec is required, not optional.
+
+--
+Storage
+
+Sessions are appended as JSONL to ~/.warden/sessions/. The file
+is the source of truth for paged history (GET /events?after=<offset>&limit=N).
+
+A central store to Postgres could be interesting, out of scope for time limit.
+
+--
+AI endpoint
+
+Endpoint, model, and key come from the environment:
+
+    WARDEN_AI_ENDPOINT  OpenAI compatible URL
+    WARDEN_AI_MODEL     Model ID
+    WARDEN_AI_KEY       Secret
+
+Any compatible endpoint works. For the hackathon we used Amazon Bedrock. AI
+requests are sent through warden, so the UI is never passed the key.
+
+--
+Requirements
+
+Linux with seccomp user-notification (CONFIG_SECCOMP, kernel >= 5.5 for the
+CONTINUE flag). Per-target isolation uses cgroup v2 (unified hierarchy at
+/sys/fs/cgroup), v1 split controllers don't work.
+
+--
+Further reading
+
+Assumed background, for curiosity:
+
+seccomp (SECure COMPuting) and user-notification
+
+  https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html
+    How seccomp filtering and user-notification fit together, the RET actions,
+    and the notify RECV/SEND/ID_VALID flow the verdict is built on.
+
+  https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html
+    The user-notification API in detail: the CONTINUE flag, ID_VALID, and the
+    freeze-until-verdict semantics.
+
+  https://man7.org/linux/man-pages/man2/seccomp.2.html
+    The seccomp() syscall itself, SET_MODE_FILTER, and the sock_fprog it takes.
+
+classic BPF
+
+  https://www.kernel.org/doc/html/latest/networking/filter.html
+    Classic BPF (cBPF): the instruction format and the load/jump/return structure
+    used to hand-write the watchlist filter.
+
+fd passing and isolation
+
+  https://man7.org/linux/man-pages/man3/cmsg.3.html
+    The CMSG macros and SCM_RIGHTS, for passing the notify fd launcher to daemon.
+
+  https://man7.org/linux/man-pages/man7/unix.7.html
+    Unix-domain sockets and ancillary data, the transport for that handoff.
+
+  https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
+    cgroup v2, the unified hierarchy used to scope a target and its descendants.
