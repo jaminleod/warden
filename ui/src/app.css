@@ -52,6 +52,10 @@
      round — otherwise the typed text sits a few pixels off every label. */
   --field: var(--s3);
 
+  /* Gutter and code must agree on line position, so the metric is shared
+     rather than written twice. */
+  --code-lh: 1.55;
+
   --col: 980px;
   --radius: 3px;
 
@@ -207,7 +211,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 /* Analyze resolves nothing, so it carries no verdict colour — same size, ink
    on the default rule, sitting beside the two that do decide. */
 .btn--action.analyze { color: var(--ink); border-color: var(--rule); }
-.btn--action:hover:not(:disabled)         { color: var(--paper); }
+/* The base case needs its own background: without one, a variant-less action
+   button would hover to near-white text on no fill and vanish. */
+.btn--action:hover:not(:disabled)         { color: var(--paper); background: var(--muted); }
 .btn--action.deny:hover:not(:disabled)    { background: var(--deny); }
 .btn--action.allow:hover:not(:disabled)   { background: var(--allow); }
 .btn--action.halt:hover:not(:disabled)    { background: var(--halt); }
@@ -339,6 +345,117 @@ body.resizing { cursor: col-resize; user-select: none; }
   padding-left: var(--field);
 }
 
+/* ---- policies popup ---- */
+/* Authoring is a mode, not a place: it takes the screen while it is open and
+   gives it all back. The halt list underneath keeps its scroll position. */
+.scrim { position: fixed; inset: 0; z-index: 40; background: rgba(20, 20, 19, .32); }
+.modal {
+  position: fixed; z-index: 41;
+  top: var(--s5); left: 50%; transform: translateX(-50%);
+  width: min(1040px, calc(100vw - var(--s5) * 2));
+  height: min(760px, calc(100vh - var(--s5) * 2));
+  display: flex; flex-direction: column;
+  background: var(--paper);
+  border: 1px solid var(--rule); border-radius: var(--radius);
+  box-shadow: 0 24px 60px -28px rgba(20, 20, 19, .55);
+}
+.modal-head, .modal-foot {
+  flex: none; display: flex; align-items: center; gap: var(--s2);
+  padding: var(--s3) var(--s4);
+}
+.modal-head { border-bottom: 1px solid var(--rule); }
+.modal-foot { border-top: 1px solid var(--rule); background: var(--paper-2); }
+.modal-title {
+  margin: 0; font-size: var(--t-mark); font-weight: 600; letter-spacing: .04em;
+}
+.modal-body { flex: 1; min-height: 0; display: flex; }
+.foot-note { font-size: var(--t-xs); color: var(--muted); margin-right: var(--s2); }
+.topbtn { flex: none; }
+
+/* Stored policies. Same entry geometry as a session in the left panel — one
+   list shape for the whole app, only the dot's meaning differs. */
+.pol-list {
+  flex: none; width: 210px; min-width: 0;
+  display: flex; flex-direction: column;
+  border-right: 1px solid var(--rule); background: var(--paper-2);
+  padding: var(--s4) 0;
+}
+.pol-list .side-list { flex: 1; min-height: 0; overflow-y: auto; }
+.sess[data-status="ok"]    .sess-dot { background: var(--allow); }
+.sess[data-status="error"] .sess-dot { background: var(--deny); }
+.pol-new { margin: var(--s3) var(--s4) 0; justify-content: center; }
+
+.pol-edit {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  padding: var(--s4); gap: var(--s3);
+}
+.pol-name-row { flex: none; display: flex; align-items: center; gap: var(--s3); }
+.k--inline { display: inline; margin: 0; flex: none; }
+.pol-name-input { flex: none; width: 16rem; }
+.pol-run {
+  font-size: var(--t-xs); color: var(--faint); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pol-nameerr {
+  margin: 0; font-family: var(--sans); font-size: var(--t-sm); color: var(--deny);
+}
+
+/* The gutter and the code share every metric that decides where a line sits:
+   family, size, line-height and vertical padding. Anything set on one and not
+   the other and the numbers drift off the lines they label. */
+.editor {
+  flex: 1; min-height: 0; display: flex; overflow: hidden;
+  background: var(--paper);
+  border: 1px solid var(--rule); border-radius: var(--radius);
+}
+.gutter, .code {
+  font-family: var(--mono); font-size: var(--t-sm);
+  line-height: var(--code-lh);
+  padding-top: var(--s2); padding-bottom: var(--s2);
+}
+.gutter {
+  flex: none; overflow: hidden; user-select: none;
+  display: flex; flex-direction: column; text-align: right;
+  padding-left: var(--s3); padding-right: var(--s2);
+  color: var(--faint); background: var(--paper-2);
+  border-right: 1px solid var(--rule);
+}
+.gline { display: block; }
+.gline.bad { color: var(--paper); background: var(--deny); font-weight: 700; }
+.code {
+  flex: 1; min-width: 0; resize: none; tab-size: 2;
+  padding-left: var(--s3); padding-right: var(--s3);
+  border: 0; outline: none; background: transparent; color: var(--ink);
+  white-space: pre; overflow: auto;
+}
+
+/* Compile result. Fixed height so the editor above it does not jump between a
+   clean run and a failing one. */
+.pol-result { flex: none; height: 8rem; overflow-y: auto; }
+.errs { list-style: none; margin: 0; padding: 0; }
+.err-hit {
+  width: 100%; font: inherit; font-size: var(--t-sm); text-align: left;
+  cursor: pointer; color: inherit; background: none;
+  border: 0; border-left: 3px solid var(--deny);
+  padding: var(--s1) var(--s3);
+  display: grid; grid-template-columns: 4.5rem minmax(0, 14rem) minmax(0, 1fr);
+  gap: var(--gap); align-items: baseline;
+}
+.err-hit:hover:not(:disabled) { background: var(--paper-2); }
+.err-hit:disabled { cursor: default; border-left-color: var(--faint); }
+.err-where { font-size: var(--t-xs); color: var(--faint); }
+.err-path {
+  font-size: var(--t-xs); color: var(--ink); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.err-msg { font-family: var(--sans); color: var(--deny); }
+.ok-line {
+  margin: 0; padding: var(--s1) var(--s3); font-size: var(--t-sm);
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2);
+}
+.ok-line.dim { font-family: var(--sans); color: var(--muted); }
+.ok-detail { font-size: var(--t-xs); color: var(--muted); }
+
 /* ---- responsive ---- */
 @media (max-width: 760px) {
   .sidebar { position: absolute; z-index: 20; height: 100%; }
@@ -351,4 +468,19 @@ body.resizing { cursor: col-resize; user-select: none; }
   .row .why { grid-column: 1 / -1; white-space: normal; }
   .btn--action { flex: 1; }
   .dock-call { font-size: var(--t-md); }
+
+  .modal {
+    top: 0; left: 0; transform: none;
+    width: 100vw; height: 100vh; border: 0; border-radius: 0;
+  }
+  .modal-body { flex-direction: column; }
+  .pol-list {
+    width: auto; max-height: 30%; padding: var(--s3) 0;
+    border-right: 0; border-bottom: 1px solid var(--rule);
+  }
+  .pol-name-row { flex-wrap: wrap; }
+  .pol-name-input { flex: 1; width: auto; }
+  .err-hit { grid-template-columns: 4.5rem minmax(0, 1fr); }
+  .err-path { grid-column: 2; }
+  .err-msg { grid-column: 1 / -1; }
 }

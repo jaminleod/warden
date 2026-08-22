@@ -264,6 +264,95 @@ null path is not an error, and it is not "no path". It means the daemon could
 not read the argument out of the target, which is why the call halted.
 
 --
+Frontend
+
+What the UI does with the above, and what it had to assume where this file is
+silent. Written from the implementation. Anything under Open needs a decision
+on the daemon side; the UI will follow whatever it turns out to be.
+
+The stream is rendered halts-only. cont events are parsed and dropped: the
+interface is a decision surface, and every row it shows is a call that stopped
+and needs, or needed, a human. Continued calls stay on the wire and in the
+session log, they are just not something to click. Nothing here depends on that
+choice. It is a product decision, recorded so the traffic is not later mistaken
+for a bug.
+
+Policy shape is never checked in the browser. The only client-side test is that
+the body parses as JSON, exactly as Policy API says. Errors coming back are
+mapped from their JSON path onto the line of the authored document and marked
+there, so a path this file emits is load-bearing: watchlist[1].rules[0].args[0]
+has to address the document as POSTed.
+
+Assumptions
+
+- Sessions come from the stream alone. With no session_started, a session
+  exists because an event named it, and the first event to mention an id opens
+  the tab. argv, cwd and exit status have no carrier until Attachment lands, so
+  a session is labelled by its number.
+
+- Reconnect reconciles against GET /pending, not against the replay. The replay
+  is idempotent as described, but it has no end marker, so there is no moment
+  at which "everything still frozen has now arrived" is known. /pending answers
+  that directly. Racing it is harmless both ways: a halt arriving after the
+  poll is deduped by notif_id, and one wrongly marked stale is revived when the
+  replay reaches it. A poll that fails marks nothing, because no answer is not
+  the same as nothing pending.
+
+- A pending halt that stops appearing is marked, not deleted. The operator gets
+  "decided elsewhere" rather than a row vanishing, since a frozen process
+  disappearing without explanation is the worse failure.
+
+- time_ms is taken as unix milliseconds. A seconds-sized value is scaled rather
+  than rendered as 1970, so a change of units cannot fail silently.
+
+- notif_id is scoped per session on every lookup, per Identity. Two sessions
+  may hold the same notif_id at the same time.
+
+- Renaming a loaded policy is a create, not a rename: the UI POSTs under the
+  new name and leaves the original stored. There is no rename in this file, and
+  quietly deleting the old one is not the UI's call to make.
+
+Open
+
+- path null is overloaded. This file says null means the daemon could not read
+  the argument, and that this is itself why the call halted. But connect,
+  socket and bind have no path argument at all: nothing failed, there is simply
+  nothing to resolve. Those are different facts sharing one encoding, and the
+  UI cannot tell them apart, so it renders both neutrally. A separate field, or
+  a sentinel distinct from null, would separate them.
+
+- POST /api/policies with dry_run against an existing name: 409 or not? A
+  conflict is about storing, and dry_run stores nothing, so it arguably should
+  compile. This file does not say. The UI assumes the 409 still applies and
+  routes dry-run for an already-stored policy through PUT, which has no
+  conflict rule. If dry_run does exempt the conflict, say so and both paths can
+  use POST.
+
+- Does PUT honour dry_run? PUT is specified as the same body and the same
+  validate/compile/persist. The UI relies on dry_run suppressing the persist
+  there too. If it does not, the check button on a stored policy is silently
+  saving it.
+
+- The 16-concurrent cap denies rather than queues. Does that denial emit an
+  event? If not, a call was refused and the operator has no record of it, which
+  is the class of event most worth keeping. A deny event with human_reason null
+  and reason naming the cap would carry it.
+
+- /analyze replies {"requested":true} on 200 but {"applied":false} on 404. The
+  key changes between the two, unlike /decision. The UI keys off the HTTP
+  status and reads neither name. If that is a copy-paste it is worth fixing
+  before a client depends on one of them.
+
+- Resolved history has no endpoint. This file says it lives in the session log
+  on disk, and readme, Storage cites GET /events?after=<offset>&limit=N, but
+  /events takes no query parameters. Nothing can read a decision back after a
+  reload, so the UI holds resolved rows in memory for the life of the page.
+
+Routing: only the policy API sits under /api. The stream, /pending, /decision,
+/analyze and /health are at the root, so a dev proxy forwards each by name
+rather than one prefix.
+
+--
 Attachment
 
 Not yet implemented. The launcher sends the notify fd over SCM_RIGHTS with a

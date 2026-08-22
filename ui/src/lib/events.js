@@ -1,48 +1,49 @@
 // Pure functions over the halt stream. No state, no DOM, no Svelte.
 // Kept plain .js (not .svelte.js) so it is trivially unit-testable.
 //
-// The contract is halts-only. There is no seq, no gap arithmetic and no
-// per-syscall feed — see ../../readme and context/warden_ui_contract.txt.
-// `notif_id` is the correlation key for everything, and it is unique only
-// WITHIN a session, so every lookup here is scoped by session.
-
-/** Verdicts a human can issue. Analyze is deliberately not one of these. */
-export const VERDICTS = {
-  allow: { glyph: '✓', label: 'allowed' },
-  deny:  { glyph: '✕', label: 'denied' }
-};
+// Wire shape is in ../../../protocol. Two things drive every decision here:
+//
+//   · A frozen call is named by (session, notif_id). notif_id is unique only
+//     WITHIN a session, so every lookup is scoped by session. There is no
+//     daemon-wide sequence, no gap counter, and nothing to refetch by offset.
+//
+//   · One flat event type carries everything, discriminated by `verdict`:
+//     cont | halt | advice | allow | deny. It is not five frame types with a
+//     `type` field — the same envelope is reused for the whole life of a call.
 
 /** What the list can be narrowed to. Not syscall types — every row is a halt. */
 export const SCOPES = ['all', 'pending', 'resolved'];
 
 /**
- * `ts` arrives as unix SECONDS: the contract's 1712345678 is April 2024,
- * read as milliseconds it would be 1970. Nothing below this threshold can
- * plausibly be a millisecond timestamp, so treat it as seconds and scale.
- * Accepting both means a daemon that later switches units cannot silently
- * render every halt as 1970.
+ * `time_ms` is unix milliseconds. This scales a seconds value up rather than
+ * trusting that blindly: a daemon that ever sends seconds would otherwise
+ * render every halt as 1970, and silently. Nothing below the threshold can
+ * plausibly be a millisecond timestamp.
  */
 export function toMs(ts) {
   if (typeof ts !== 'number' || !Number.isFinite(ts)) return Date.now();
   return ts < 1e12 ? ts * 1000 : ts;
 }
 
-/** Build the UI's record for a halt from a `halt` frame. */
+/** Build the UI's record for a frozen call from a `halt` event. */
 export function haltFrom(ev, gen = 0) {
   return {
-    session_id: ev.session_id,
+    session: ev.session,
     notif_id: ev.notif_id,
-    pid: ev.pid,
+    pid: ev.pid ?? null,
+    nr: ev.nr ?? null,
     syscall: ev.syscall ?? '?',
-    args: Array.isArray(ev.args) ? ev.args : [],
+    // null is meaningful: the daemon could not read the argument out of the
+    // target, which is itself why the call halted. It is not "no path".
+    path: ev.path ?? null,
     reason: ev.reason ?? null,
-    ts: toMs(ev.ts),
+    ts: toMs(ev.time_ms),
 
     state: 'pending',        // pending | resolved | stale
     verdict: null,           // allow | deny, once resolved
     human_reason: null,
     ai_reason: null,
-    analyzing: false,        // Analyze posted, advice not back yet
+    analyzing: false,        // analyze posted, advice not back yet
     resolvedTs: null,
     gen                      // connection generation, for replay reconcile
   };
@@ -52,7 +53,7 @@ export function haltFrom(ev, gen = 0) {
  * Idempotent insert. The daemon replays the whole pending set on every
  * (re)connect, so the same halt arrives again and again; re-stamping the
  * generation is the point of the replay, overwriting the row is not — that
- * would wipe locally-held state like a pending Analyze.
+ * would wipe locally-held state like a pending analyze.
  *
  * A halt marked stale by an earlier reconcile and then seen again is
  * genuinely still frozen, so it comes back to pending.
@@ -69,29 +70,30 @@ export function upsertHalt(halts, ev, gen = 0) {
 }
 
 /**
- * Apply a `resolved` frame. The broadcast is the source of truth: it lands
- * whether this tab issued the verdict, another operator did, or a POST from
- * here raced and lost. A resolved for a halt we never saw still records —
- * resolved history is not replayed, so the frame may be all we ever get.
+ * Apply a terminal event (verdict allow or deny). The broadcast is the source
+ * of truth: it lands whether this tab issued the decision, another operator
+ * did, or a POST from here raced and lost. A resolution for a halt we never
+ * saw still records — resolved history is not replayed, so the event may be
+ * all we ever get.
  */
 export function applyResolved(halts, ev) {
   let h = halts.find((x) => x.notif_id === ev.notif_id);
   if (!h) {
-    h = haltFrom({ ...ev, syscall: ev.syscall ?? '—', args: [] });
+    h = haltFrom(ev);
     halts.push(h);
   }
   h.state = 'resolved';
   h.verdict = ev.verdict ?? null;
   h.human_reason = ev.human_reason ?? null;
-  // ai_reason is null on resolved unless Analyze ran; an advice frame that
+  // ai_reason is null on a resolution unless analyze ran; an advice event that
   // already arrived is not contradicted by that null.
   h.ai_reason = ev.ai_reason ?? h.ai_reason ?? null;
   h.analyzing = false;
-  h.resolvedTs = toMs(ev.ts);
+  h.resolvedTs = toMs(ev.time_ms);
   return halts;
 }
 
-/** Apply an `advice` frame. Non-terminal: the halt stays pending. */
+/** Apply an `advice` event. Non-terminal: the halt stays frozen and pending. */
 export function applyAdvice(halts, ev) {
   const h = halts.find((x) => x.notif_id === ev.notif_id);
   if (!h) return halts;
@@ -101,16 +103,15 @@ export function applyAdvice(halts, ev) {
 }
 
 /**
- * Pending halts left over from a previous connection.
+ * Pending halts the daemon no longer holds.
  *
- * The reconnect replay is authoritative: anything still marked pending that
- * the replay did not re-send was resolved while this browser was away, and
- * the `resolved` broadcast for it is gone. Stale rows are marked, not
- * deleted — a frozen process silently vanishing from the list is worse than
- * one labelled as decided elsewhere.
+ * /pending is authoritative: anything still marked pending here that is absent
+ * from it was resolved while this browser was away, and the terminal event for
+ * it is gone. Stale rows are marked, not deleted — a frozen process silently
+ * vanishing from the list is worse than one labelled as decided elsewhere.
  */
-export function stalePending(halts, gen) {
-  return halts.filter((h) => h.state === 'pending' && h.gen !== gen);
+export function stalePending(halts, liveIds) {
+  return halts.filter((h) => h.state === 'pending' && !liveIds.has(h.notif_id));
 }
 
 export function pendingCount(halts) {
@@ -119,16 +120,29 @@ export function pendingCount(halts) {
   return n;
 }
 
-/** One-line rendering of the frozen call. `args` are pre-decoded by the daemon. */
+/**
+ * One-line rendering of the call. The syscall name, then its resolved path —
+ * `nr` is deliberately never shown, since the same number is a different call
+ * on another ABI.
+ */
 export function describeHalt(h) {
-  return `${h.syscall}(${h.args.join(', ')})`;
+  return h.path ? `${h.syscall} ${h.path}` : h.syscall;
 }
 
-/** Tab label. The command is what an operator recognises, not the session id. */
+/** True when the daemon could not read the path argument out of the target. */
+export function pathUnreadable(h) {
+  return h.path === null || h.path === undefined;
+}
+
+/**
+ * Sidebar label. argv arrives with the attachment HELLO frame, which is not
+ * implemented yet, so today this is the session number — but the moment the
+ * daemon sends a command it is what the operator recognises, not the number.
+ */
 export function sessionLabel(s) {
   const argv = s?.argv ?? [];
-  if (!argv.length) return s?.id ?? 'session';
-  const bin = argv[0].split('/').pop();
+  if (!argv.length) return `Session ${s?.id ?? '?'}`;
+  const bin = String(argv[0]).split('/').pop();
   return [bin, ...argv.slice(1)].join(' ');
 }
 
@@ -137,11 +151,12 @@ export function matchesQuery(h, query) {
   const q = query.toLowerCase();
   return (
     h.syscall.toLowerCase().includes(q) ||
-    h.args.some((a) => String(a).toLowerCase().includes(q)) ||
+    String(h.path ?? '').toLowerCase().includes(q) ||
     String(h.reason ?? '').toLowerCase().includes(q) ||
     String(h.verdict ?? '').includes(q) ||
     String(h.human_reason ?? '').toLowerCase().includes(q) ||
     String(h.ai_reason ?? '').toLowerCase().includes(q) ||
+    String(h.pid ?? '').includes(q) ||
     String(h.notif_id).includes(q)
   );
 }

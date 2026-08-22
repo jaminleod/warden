@@ -1,126 +1,263 @@
-// Pure-function tests. No DOM, no Svelte, no server.
-//   node test/events.test.mjs
+// Unit tests for the pure layer. Run with `npm test`.
+//
+// Weighted toward reconcile and idempotency, because those are the paths where
+// a bug means a frozen process is misrepresented — shown as decided when it is
+// still waiting, or dropped from the list entirely.
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
 import {
   toMs, haltFrom, upsertHalt, applyResolved, applyAdvice, stalePending,
-  pendingCount, describeHalt, sessionLabel, matchesQuery, matchesScope,
-  formatDuration
+  pendingCount, describeHalt, pathUnreadable, sessionLabel, matchesQuery,
+  matchesScope, formatTs, formatDuration
 } from '../src/lib/events.js';
 
-let fails = 0;
-const eq = (a, b, m) => {
-  const A = JSON.stringify(a), B = JSON.stringify(b);
-  if (A !== B) { console.log('FAIL', m, A, '!=', B); fails++; }
-  else console.log('ok  ', m);
-};
+import { jsonPathLines, locateErrors } from '../src/lib/jsonpath.js';
 
-const halt = (notif_id, over = {}) => ({
-  type: 'halt', session_id: 's_01', notif_id, pid: 4830,
-  syscall: 'connect', args: ['fd=7', '203.0.113.9:443'],
-  reason: 'outbound network is not expected', ts: 1712345690, ...over
+/** A halt event as the daemon emits it. */
+const halt = (over = {}) => ({
+  session: 1,
+  notif_id: 90422,
+  time_ms: 1787413055501,
+  pid: 93863,
+  nr: 34,
+  syscall: 'mkdirat',
+  verdict: 'halt',
+  path: '/tmp/warden_probe',
+  reason: 'scratch dirs only',
+  ai_reason: null,
+  human_reason: null,
+  ...over
 });
 
-/* ---- timestamps: the contract sends unix seconds ---- */
-eq(toMs(1712345690), 1712345690000, 'seconds scale to ms');
-eq(toMs(1712345690000), 1712345690000, 'ms pass through');
-eq(new Date(toMs(1712345690)).getUTCFullYear(), 2024, 'a halt is not from 1970');
+/* ------------------------------------------------------------------- time  */
 
-/* ---- replay idempotency: notif_id dedups ---- */
-{
-  const hs = [];
-  upsertHalt(hs, halt(90422), 1);
-  upsertHalt(hs, halt(90422), 1);
-  upsertHalt(hs, halt(90422), 2);
-  eq(hs.length, 1, 'replaying the same halt does not duplicate it');
-  eq(hs[0].gen, 2, 'replay re-stamps the generation');
-}
+test('time_ms passes through as milliseconds', () => {
+  assert.equal(toMs(1787413055501), 1787413055501);
+});
 
-{
-  // Analyze is in flight when the socket drops and the halt is replayed.
-  const hs = [];
-  upsertHalt(hs, halt(90422), 1);
-  hs[0].analyzing = true;
-  hs[0].ai_reason = 'looks like exfil';
-  upsertHalt(hs, halt(90422), 2);
-  eq([hs[0].analyzing, hs[0].ai_reason], [true, 'looks like exfil'],
-     'replay does not clobber locally held state');
-}
+test('a seconds timestamp is scaled rather than rendered as 1970', () => {
+  assert.equal(toMs(1712345678), 1712345678000);
+});
 
-{
-  const hs = [];
-  upsertHalt(hs, halt(90422), 1);
-  hs[0].state = 'stale';
-  upsertHalt(hs, halt(90422), 2);
-  eq(hs[0].state, 'pending', 'a stale halt seen again is still frozen');
-}
+test('a missing timestamp falls back to now, not NaN', () => {
+  assert.ok(Math.abs(toMs(undefined) - Date.now()) < 1000);
+});
 
-/* ---- reconcile against the replay ---- */
-{
-  const hs = [];
-  upsertHalt(hs, halt(1), 1);   // resolved while we were disconnected
-  upsertHalt(hs, halt(2), 1);
-  upsertHalt(hs, halt(2), 2);   // came back in the replay
-  upsertHalt(hs, halt(3), 2);   // new since reconnect
-  eq(stalePending(hs, 2).map((h) => h.notif_id), [1],
-     'only pending halts the replay omitted are stale');
-}
+/* ---------------------------------------------------------------- upsert   */
 
-{
-  const hs = [];
-  upsertHalt(hs, halt(1), 1);
-  applyResolved(hs, { notif_id: 1, verdict: 'deny', ts: 1712345695 });
-  eq(stalePending(hs, 2).length, 0, 'an already-resolved halt is never stale');
-}
+test('a halt event becomes a pending record', () => {
+  const h = haltFrom(halt());
+  assert.equal(h.state, 'pending');
+  assert.equal(h.verdict, null);
+  assert.equal(h.notif_id, 90422);
+  assert.equal(h.path, '/tmp/warden_probe');
+});
 
-/* ---- resolution ---- */
-{
-  const hs = [];
-  upsertHalt(hs, halt(90422), 1);
-  applyResolved(hs, {
-    notif_id: 90422, verdict: 'deny',
-    human_reason: 'exfil to unknown host', ai_reason: null, ts: 1712345695
-  });
-  const h = hs[0];
-  eq([h.state, h.verdict, h.human_reason], ['resolved', 'deny', 'exfil to unknown host'],
-     'resolved carries the verdict and the human reason');
-  eq(pendingCount(hs), 0, 'a resolved halt is not pending');
-}
+test('replaying the same halt does not duplicate it', () => {
+  const list = [];
+  upsertHalt(list, halt(), 1);
+  upsertHalt(list, halt(), 2);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].gen, 2, 'the replay re-stamps the generation');
+});
 
-{
-  // Advice landed first; the resolved frame's null must not erase it.
-  const hs = [];
-  upsertHalt(hs, halt(90422), 1);
-  applyAdvice(hs, { notif_id: 90422, ai_reason: 'consistent with exfil' });
-  eq([hs[0].state, hs[0].analyzing], ['pending', false],
-     'advice is non-terminal: the halt stays frozen');
-  applyResolved(hs, { notif_id: 90422, verdict: 'deny', ai_reason: null, ts: 1 });
-  eq(hs[0].ai_reason, 'consistent with exfil', 'a null ai_reason does not erase advice');
-}
+test('a replay does not clobber locally held state', () => {
+  const list = [];
+  upsertHalt(list, halt(), 1);
+  list[0].analyzing = true;
+  list[0].ai_reason = 'advice that already came back';
 
-{
-  // Resolved history is not replayed, so a resolve can be the first we hear.
-  const hs = [];
-  applyResolved(hs, { session_id: 's_01', notif_id: 777, verdict: 'allow', ts: 1712345695 });
-  eq([hs.length, hs[0].state, hs[0].verdict], [1, 'resolved', 'allow'],
-     'a resolve for an unseen halt still records');
-}
+  upsertHalt(list, halt(), 2);
 
-/* ---- display ---- */
-eq(describeHalt(haltFrom(halt(1))), 'connect(fd=7, 203.0.113.9:443)', 'call renders with decoded args');
-eq(sessionLabel({ argv: ['/usr/bin/python3', 'build.py'] }), 'python3 build.py', 'tab label uses the basename');
-eq(sessionLabel({ id: 's_09', argv: [] }), 's_09', 'a session with no argv falls back to its id');
+  assert.equal(list[0].analyzing, true, 'an in-flight analyze survives');
+  assert.equal(list[0].ai_reason, 'advice that already came back');
+});
 
-{
-  const h = haltFrom(halt(90422));
-  eq(matchesQuery(h, '203.0.113'), true, 'search reaches into decoded args');
-  eq(matchesQuery(h, 'outbound'), true, 'search reaches the policy reason');
-  eq(matchesQuery(h, 'ptrace'), false, 'unrelated query does not match');
-  eq(matchesScope(h, 'pending'), true, 'pending scope keeps a frozen halt');
-  eq(matchesScope(h, 'resolved'), false, 'resolved scope drops a frozen halt');
-}
+test('a halt seen again after being marked stale is pending again', () => {
+  const list = [];
+  upsertHalt(list, halt(), 1);
+  list[0].state = 'stale';
+  upsertHalt(list, halt(), 2);
+  assert.equal(list[0].state, 'pending');
+});
 
-eq(formatDuration(400), '400ms', 'sub-second duration');
-eq(formatDuration(4200), '4.2s', 'seconds duration');
-eq(formatDuration(125000), '2m 5s', 'minutes duration');
+/* -------------------------------------------------------------- reconcile  */
 
-console.log(fails ? `\n${fails} FAILED` : '\nall passed');
-process.exit(fails ? 1 : 0);
+test('stalePending picks only pending halts absent from /pending', () => {
+  const list = [];
+  upsertHalt(list, halt({ notif_id: 1 }), 1);
+  upsertHalt(list, halt({ notif_id: 2 }), 1);
+  upsertHalt(list, halt({ notif_id: 3 }), 1);
+
+  // The daemon still holds 1 and 3.
+  const stale = stalePending(list, new Set([1, 3]));
+  assert.deepEqual(stale.map((h) => h.notif_id), [2]);
+});
+
+test('a resolved halt is never stale, however old', () => {
+  const list = [];
+  upsertHalt(list, halt(), 1);
+  applyResolved(list, halt({ verdict: 'allow' }));
+  assert.equal(stalePending(list, new Set()).length, 0);
+});
+
+/* --------------------------------------------------------------- resolve   */
+
+test('a terminal event records the verdict and the operator reason', () => {
+  const list = [];
+  upsertHalt(list, halt(), 1);
+  applyResolved(list, halt({ verdict: 'deny', human_reason: 'not a scratch dir' }));
+
+  assert.equal(list[0].state, 'resolved');
+  assert.equal(list[0].verdict, 'deny');
+  assert.equal(list[0].human_reason, 'not a scratch dir');
+  assert.ok(list[0].resolvedTs);
+});
+
+test('advice is non-terminal: the call stays frozen', () => {
+  const list = [];
+  upsertHalt(list, halt(), 1);
+  list[0].analyzing = true;
+  applyAdvice(list, halt({ verdict: 'advice', ai_reason: 'looks like exfiltration' }));
+
+  assert.equal(list[0].state, 'pending', 'advice must not resolve anything');
+  assert.equal(list[0].analyzing, false);
+  assert.equal(list[0].ai_reason, 'looks like exfiltration');
+});
+
+test('a null ai_reason on the resolution does not erase advice', () => {
+  const list = [];
+  upsertHalt(list, halt(), 1);
+  applyAdvice(list, halt({ verdict: 'advice', ai_reason: 'the model said this' }));
+  applyResolved(list, halt({ verdict: 'allow', ai_reason: null }));
+
+  assert.equal(list[0].ai_reason, 'the model said this');
+});
+
+test('a resolution for a halt never seen still records', () => {
+  // Resolved history is not replayed, so this event may be all we ever get.
+  const list = [];
+  applyResolved(list, halt({ verdict: 'allow', human_reason: 'fine' }));
+  assert.equal(list.length, 1);
+  assert.equal(list[0].verdict, 'allow');
+  assert.equal(list[0].syscall, 'mkdirat');
+});
+
+test('advice for a halt never seen is dropped, not invented', () => {
+  const list = [];
+  applyAdvice(list, halt({ verdict: 'advice', ai_reason: 'x' }));
+  assert.equal(list.length, 0);
+});
+
+/* ---------------------------------------------------------------- display  */
+
+test('pendingCount counts only frozen calls', () => {
+  const list = [];
+  upsertHalt(list, halt({ notif_id: 1 }), 1);
+  upsertHalt(list, halt({ notif_id: 2 }), 1);
+  applyResolved(list, halt({ notif_id: 2, verdict: 'allow' }));
+  assert.equal(pendingCount(list), 1);
+});
+
+test('describeHalt shows the name and path, never the syscall number', () => {
+  const h = haltFrom(halt());
+  assert.equal(describeHalt(h), 'mkdirat /tmp/warden_probe');
+  assert.ok(!describeHalt(h).includes('34'), 'nr is ABI-specific and must not be shown');
+});
+
+test('a null path is a distinct state, not an empty one', () => {
+  const h = haltFrom(halt({ path: null, syscall: 'connect' }));
+  assert.equal(describeHalt(h), 'connect');
+  assert.equal(pathUnreadable(h), true);
+  assert.equal(pathUnreadable(haltFrom(halt())), false);
+});
+
+test('a session with no argv is labelled by number', () => {
+  assert.equal(sessionLabel({ id: 3, argv: [] }), 'Session 3');
+});
+
+test('argv, once the attachment channel sends it, wins over the number', () => {
+  assert.equal(
+    sessionLabel({ id: 3, argv: ['/usr/bin/python3', 'build.py'] }),
+    'python3 build.py'
+  );
+});
+
+test('query matches path, reason and ids', () => {
+  const h = haltFrom(halt());
+  assert.ok(matchesQuery(h, 'warden_probe'));
+  assert.ok(matchesQuery(h, 'scratch'));
+  assert.ok(matchesQuery(h, '90422'));
+  assert.ok(matchesQuery(h, ''), 'an empty query hides nothing');
+  assert.ok(!matchesQuery(h, 'execve'));
+});
+
+test('scope splits pending from everything decided', () => {
+  const h = haltFrom(halt());
+  assert.ok(matchesScope(h, 'all') && matchesScope(h, 'pending'));
+  assert.ok(!matchesScope(h, 'resolved'));
+
+  h.state = 'stale';
+  assert.ok(matchesScope(h, 'resolved'), 'stale is decided, just not here');
+});
+
+test('formatTs and formatDuration render without throwing', () => {
+  assert.match(formatTs(Date.now()), /^\d{2}:\d{2}:\d{2}$/);
+  assert.equal(formatDuration(400), '400ms');
+  assert.equal(formatDuration(2500), '2.5s');
+  assert.equal(formatDuration(90_000), '1m 30s');
+});
+
+/* --------------------------------------------------------------- jsonpath  */
+
+const POLICY = `{
+  "describe": "HTTP frontend.",
+  "watchlist": [
+    { "syscall": "execve", "reason": "no spawning" },
+    {
+      "syscall": "openat",
+      "rules": [
+        { "args": [ { "arg": 1, "kind": "flags", "op": "under" } ] }
+      ]
+    },
+    { "syscall": "conect" }
+  ]
+}`;
+
+test('every backend path shape resolves to its line', () => {
+  const ix = jsonPathLines(POLICY);
+  assert.equal(ix.get('describe'), 2);
+  assert.equal(ix.get('watchlist'), 3);
+  assert.equal(ix.get('watchlist[0].syscall'), 4);
+  assert.equal(ix.get('watchlist[1].rules[0].args[0]'), 8);
+  assert.equal(ix.get('watchlist[1].rules[0].args[0].op'), 8);
+  assert.equal(ix.get('watchlist[2].syscall'), 11);
+});
+
+test('locateErrors puts the backend errors from the protocol on real lines', () => {
+  const located = locateErrors([
+    { path: 'watchlist[1].rules[0].args[0]', message: "op 'under' not valid for kind 'flags'" },
+    { path: 'watchlist[2].syscall', message: "unknown syscall 'conect'" }
+  ], POLICY);
+
+  assert.deepEqual(located.map((e) => e.line), [8, 11]);
+});
+
+test('a path the document does not contain falls back to its parent', () => {
+  // A missing required field is reported where it should have been.
+  const [e] = locateErrors(
+    [{ path: 'watchlist[0].rules[0].args', message: 'required' }], POLICY);
+  assert.equal(e.line, 4, 'walks up to the entry that is actually present');
+});
+
+test('an unresolvable path yields a null line rather than a wrong one', () => {
+  const [e] = locateErrors([{ path: 'name', message: 'already exists' }], POLICY);
+  assert.equal(e.line, null);
+});
+
+test('indexing survives an empty document', () => {
+  assert.equal(jsonPathLines('').size, 0);
+  assert.deepEqual(locateErrors([], ''), []);
+});

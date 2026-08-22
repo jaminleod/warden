@@ -8,8 +8,15 @@ To be clear here, there is no AI interaction in this layer. The only thing we ge
 from AI here is the responses from it from the backend, this keeps it secure from
 injections and whatnot.
 
-It is written against the locked contract in context/warden_ui_contract.txt.
-The stream is halts only. There is no per-syscall feed, no taint, and no seq.
+It is written against `protocol` in the repository root, which is the wire
+contract between warden's parts. Read that first; this file only explains what
+the frontend does with it.
+
+The stream is halts only. The protocol also carries `cont` events for watched
+calls that policy continues, and the interface drops them on ingest: this is a
+decision surface, and every row it shows is a call that stopped and needs, or
+needed, a human. Continued calls belong in the session log. There is no seq, no
+gap arithmetic, and no taint.
 
 
 src/main.js
@@ -31,10 +38,22 @@ in the kernel and waits for a human. Halts are the only per-call events the
 browser ever receives, and quiet is the healthy state, not a stall.
 
 A halt is pending until it is resolved. A pending halt is a frozen process, so
-pending is the only state the interface must never get wrong. `notif_id`
-identifies a halt within a session and is the correlation key for everything:
-the row's identity, the verdict POST, the analyze POST, and the resolved
-broadcast that closes it.
+pending is the only state the interface must never get wrong. A frozen call is
+named by (session, notif_id) — notif_id is the kernel notification id and is
+unique only WITHIN a session, so every lookup is scoped by session. It is the
+correlation key for everything: the row's identity, the /decision POST, the
+/analyze POST, and the terminal event that closes it.
+
+There is one flat event shape, discriminated by `verdict`: cont, halt, advice,
+allow or deny. It is not five frame types with a `type` field — the same
+envelope is reused for the whole life of a call. There is also no
+session_started and no session_ended: a session exists because an event named
+it, and the first event to mention an id opens the tab.
+
+argv and cwd would come from the attachment HELLO frame, which is not
+implemented, so no event on the stream carries them. Sessions are therefore
+labelled by number for now; sessionLabel already prefers a command when one
+arrives.
 
 Because a halt freezes only the calling thread, one session can have several
 pending halts at once. Pending is a set, not a single active halt.
@@ -57,21 +76,45 @@ frame that ever mentions it, and it will not let a null ai_reason erase advice
 that already arrived. applyAdvice attaches AI advice and leaves the halt pending,
 which is the whole point of Analyze being non-terminal.
 
-stalePending is the reconcile rule, and it is worth stating plainly. The replay
-after a connect is authoritative: every halt the daemon still holds frozen has
-just been re-sent and carries the current generation, so anything still marked
-pending with an older generation was decided while the browser was away and its
-resolved broadcast is gone. Those rows are marked, not deleted, because a frozen
-process disappearing from the list without explanation is worse than one labelled
-as decided elsewhere.
+stalePending is the reconcile rule, and it is worth stating plainly. GET
+/pending is authoritative: it lists exactly what the daemon still holds frozen,
+so anything the browser still calls pending that is absent from it was decided
+while the browser was away and its terminal event is gone. Those rows are
+marked, not deleted, because a frozen process disappearing from the list without
+explanation is worse than one labelled as decided elsewhere.
 
-toMs exists because ts arrives as unix seconds. Read as milliseconds every halt
-would render as 1970, so anything below a threshold no plausible millisecond
-timestamp can be under is scaled. It accepts both, so a later change of units on
-the daemon side cannot silently break every timestamp.
+toMs takes time_ms, which the protocol specifies as unix milliseconds. It still
+scales a seconds-sized value up rather than trusting that blindly, because a
+daemon that ever sent seconds would otherwise render every halt as 1970, and
+silently.
 
-The rest — describeHalt, sessionLabel, matchesQuery, matchesScope, formatTs,
-formatDuration — is display.
+describeHalt renders the syscall name and its resolved path. It never shows nr:
+34 is mkdirat on arm64 and something else on x86_64, so the number is
+meaningless without the ABI beside it.
+
+pathUnreadable exists because a null path is a distinct state rather than an
+empty one. It does not mean the call had no path argument — it means the daemon
+could not read one out of the target, which is itself grounds to stop the call,
+and the dock says so rather than rendering a blank.
+
+The rest — sessionLabel, matchesQuery, matchesScope, formatTs, formatDuration —
+is display.
+
+
+src/lib/jsonpath.js
+
+Pure, and tested alongside events.js. The backend reports policy failures as
+{ path, message }, with paths like watchlist[1].rules[0].args[0]. To mark those
+in the editor's gutter the interface needs the line each path sits on, and
+JSON.parse throws positions away, so this walks the text and records where every
+value starts.
+
+locateErrors resolves each error to a line and walks up the path when the exact
+node is not present — a missing required field is reported at the path it should
+have been at, and pointing at the enclosing entry beats pointing nowhere. A path
+that resolves to nothing yields a null line rather than a wrong one.
+
+It is a locator, not a validator.
 
 
 src/lib/stream.svelte.js
@@ -80,42 +123,41 @@ All state and all network traffic. The filename has to end in .svelte.js rather
 than plain .js, because Svelte 5 only allows runes such as $state outside a
 component in files named that way. Renaming it to stream.js will break the build.
 
-The single export named store holds connection, which is one of idle, connecting,
-live, retrying or closed; sessions, each with its argv, root pid, exit status and
-its own list of halts; activeId, the session whose tab is showing; and error.
+The single export named store holds connection, which is one of idle,
+connecting, live, retrying or closed; sessions, each with its own list of halts;
+activeId, the session whose tab is showing; and error.
 
-A session is created on session_started, and also created as a stub by any frame
-that names a session the browser has not seen. The reconnect replay resends
-pending halts but promises nothing about resending session_started, and a frozen
-process must never be unreachable because its opening frame was missed.
+A session is created as a stub by any event that names one the browser has not
+seen, because the protocol has no session_started to create it from and a frozen
+process must never be unreachable for want of an opening frame.
 
-connect opens an EventSource against /api/stream. It listens both on onmessage
-and on a named listener per type, because the frame carries `type` and the daemon
-may or may not also set the SSE event name to it; named events never reach
-onmessage, so listening both ways is the only way to work against either choice.
-A dropped connection retries with exponential backoff from half a second to ten.
+connect opens an EventSource against /events. Frames are plain `data:` lines
+with no event name, so onmessage is the only listener needed. A dropped
+connection retries with exponential backoff from half a second to ten.
 
-There is no since parameter and no gap arithmetic. Reconnect is handled by
-reconcile: opening the socket bumps a generation counter, every halt that arrives
-is stamped with it, and once the replay has gone quiet for a moment anything
-still pending under an older generation is marked stale.
+There is no ?after parameter and no gap arithmetic. On connect the daemon
+replays every currently-pending halt as fresh halt events and then resumes live;
+notif_id dedups, so upsertHalt makes the replay idempotent.
 
-That moment is the one guess in this file. The contract has the daemon replay
-and then resume live, but defines no end-of-replay marker, so the boundary is
-inferred from a window that re-arms on each incoming halt — a slow or large
-replay extends it rather than being cut short. Guessing late only delays a stale
-label; guessing early would wrongly mark a live frozen process. If the daemon
-ever emits an explicit replay-complete frame, delete the timer and use it.
+Reconcile is what the replay is for. The protocol defines no end-of-replay
+marker, so rather than guess when the replay is over, reconcile asks: it reads
+GET /pending, which is authoritative, and marks any locally-pending halt absent
+from that list as stale. Racing the replay is harmless in both directions — a
+halt arriving afterwards is upserted and revives itself out of stale, and one
+marked stale in error comes back the moment the replay reaches it. If /pending
+cannot be read, nothing is marked: no answer is not the same as "nothing is
+pending", and marking every frozen call stale because a poll failed would be the
+worst available guess.
 
-sendVerdict posts to /api/verdict and echoes notif_id, without which the daemon
-cannot match the reply to the frozen call. It treats 409 already_resolved as
-success rather than failure, because a 409 means another tab or operator won the
-race and the correct response is to let the resolved broadcast reconcile the
-view, not to show an error.
+sendVerdict posts to /decision with { session, notif_id, action, reason? }. A
+404, or an applied:false body, means no such call is waiting — another operator
+got there first, or it was never halted. The protocol is explicit that this is a
+stale click rather than an error, so it is treated as success and triggers a
+re-read of /pending.
 
-requestAnalyze posts to /api/analyze and only marks the request in flight. The
-advice comes back on the stream as an advice frame, not in the response, and the
-halt stays frozen throughout.
+requestAnalyze posts to /analyze and only marks the request in flight. The
+advice comes back on the stream as an event with verdict advice, not in the
+response, and the call stays frozen throughout — analyze resolves nothing.
 
 The browser never holds an API key and never talks to any model directly. The
 advice shown beside a halt is pushed down the stream by the supervisor, which
@@ -160,6 +202,51 @@ Connection state is shown only when it is not live. A working stream is the
 normal case and does not need a badge; a stream that is retrying or closed is
 not carrying halts, and that is worth the operator's eye.
 
+Policies open from a button in the header, as a dialog over the whole app rather
+than a fourth region. Authoring a policy is a mode with nothing to do with
+watching halts, and it wants the width; taking the screen and giving it all back
+keeps the halt list's scroll position and stops the layout growing a panel that
+is empty most of the time.
+
+
+src/Policies.svelte and src/lib/policies.svelte.js
+
+The policy editor. The division of labour is fixed by `protocol` and is not
+negotiable: the backend validates, compiles the watchlist to cBPF, and persists;
+the browser checks that the payload is valid JSON and renders whatever comes
+back. So there is no syscall table here, no op/kind matrix, and no shape
+checking of any kind. One implementation of the rules, no drift — a policy this
+interface thinks is wrong still goes to the daemon, because the daemon is right.
+
+The editor is the authored JSON as text, with a line-number gutter. Backend
+errors are mapped to lines through jsonpath.js and marked in that gutter, and
+listed underneath with their path; clicking one puts the caret on its line. An
+error whose path is not in the document — `name`, which lives in its own field,
+or a missing required key — still gets listed, with no line rather than a
+guessed one.
+
+The gutter and the code box share every metric that decides where a line sits:
+family, size, line-height and vertical padding. Set one and not the other and
+the numbers drift off the lines they label. The gutter has no scrollbar of its
+own and is driven from the textarea's scroll position.
+
+Check is a dry run: it compiles and stores nothing, so a half-written policy can
+be validated without being saved. For a stored policy it goes through PUT rather
+than POST, because POST treats an existing name as a 409 conflict and the
+protocol does not say dry_run exempts it — the route with no conflict rule is
+the safe one.
+
+Save is POST for a new name and PUT for the one that was loaded, so a rename
+creates rather than overwriting something else. After a PUT the footer says
+"applies to new runs": a live session's filter is baked in at exec and immutable,
+so an overwrite cannot reach the run already using it.
+
+Delete asks for confirmation in place, and surfaces the 409 naming the session
+when a running one is using the policy.
+
+The transport is swappable, so ?mock drives this exact state machine with no
+daemon behind it.
+
 src/app.css
 
 Every visual component lives here as global classes. There are no style blocks in
@@ -182,9 +269,11 @@ src/lib/mock.js
 Enable with ?mock, and ?mock&degraded for the case where advice never returns.
 It runs two overlapping sessions with the second holding two simultaneously
 frozen threads, and it drives the same ingest path as real SSE frames. It sends
-ts in seconds and args as an array of pre-decoded strings, exactly as the
-contract specifies — if the mock is more forgiving than the daemon, integration
-fails late.
+time_ms in milliseconds, session as an integer, and one flat envelope
+discriminated by verdict, exactly as the protocol specifies — if the mock is
+more forgiving than the daemon, integration fails late. It emits a cont event
+too, so that the interface dropping them is exercised rather than assumed, and
+one halt with a null path, so that rendering is exercised as well.
 
 Its notif_ids are fixed rather than drawn from a counter, and a second start
 replaces the first. A halt is identified by its notif_id, so restarting the mock
@@ -197,11 +286,20 @@ only thing the kernel can produce: seccomp reports the thread id, and a frozen
 thread cannot issue a second syscall while it is frozen. One pid appears twice
 only in sequence, never at once.
 
+mockPolicyFetch stands in for the policy API, with the same status codes and
+body shapes, including both 409s — an existing name on POST, and a delete of a
+policy a running session is using. Those are the cases most likely to be got
+wrong, so the mock has to be able to produce them. Its compiler checks the few
+things it can (unknown and duplicate syscalls, op/kind pairings, a deny entry
+with no rules, a relative path under `under`) purely so there are real errors to
+paint onto real lines.
+
 
 test/events.test.mjs
 
 npm test. Covers the reconcile and idempotency rules, which are the ones where a
-bug leaves a frozen process unreachable, plus resolution and display.
+bug leaves a frozen process unreachable, plus resolution, display, and the
+path-to-line mapping the policy editor's gutter depends on.
 
 
 vite.config.js
@@ -215,14 +313,26 @@ in the dist directory, which is what Benjamin embeds.
 
 What the frontend expects from the server
 
-GET  /api/stream   SSE. session_started, halt, resolved, advice, session_ended.
-                   Every frame carries type and session_id. On every connect,
-                   replay the currently-pending halts, then resume live.
-POST /api/verdict  { session_id, notif_id, verdict, human_reason? } -> 200,
-                   or 409 { error: "already_resolved", notif_id }.
-POST /api/analyze  { session_id, notif_id } -> 200. Advice returns on the stream.
-GET  /api/sessions, /api/sessions/<id>   closed-session history from the JSONL
-                   log. Not the live path, and not yet consumed by the interface.
+Loopback, 127.0.0.1:7878. Shapes and status codes are in `protocol`.
+
+GET  /events    SSE. One flat event per frame, discriminated by verdict:
+                cont, halt, advice, allow, deny. Every event carries session
+                and notif_id. On every connect, replay the currently-pending
+                halts as fresh halt events, then resume live.
+GET  /pending   { pending: [{ session, notif_id }] }. Authoritative, and what
+                reconcile reads on connect and after a stale click.
+POST /decision  { session, notif_id, action, reason? } -> { applied: true },
+                or 404 { applied: false } when nothing is waiting.
+POST /analyze   { session, notif_id } -> { requested: true }. Non-terminal;
+                advice returns on the stream.
+GET  /health    { ok, sessions, pending }. Not consumed by the interface.
+
+     /api/policies   POST, PUT /<name>, GET, GET /<name>, DELETE /<name>.
+                     The daemon validates, compiles and persists; the browser
+                     checks only that the payload parses as JSON.
+
+The dev server proxies each of these by name rather than by one prefix, because
+only the policy API sits under /api.
 
 One thing matters more than it looks: the stream must not be compressed or
 buffered by anything in front of it, or halts arrive in clumps or not at all —

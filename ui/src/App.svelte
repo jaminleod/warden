@@ -1,13 +1,15 @@
 <script>
   import logo from './assets/warden.webp';
   import faviconUrl from './assets/warden_icon.webp';
+  import Policies from './Policies.svelte';
   import {
     store, ingest, connect, sendVerdict, requestAnalyze, selectSession
   } from './lib/stream.svelte.js';
-  import { startMock, mockVerdict, mockAnalyze } from './lib/mock.js';
+  import { policies, openPolicies, setPolicyTransport } from './lib/policies.svelte.js';
+  import { startMock, mockVerdict, mockAnalyze, mockPolicyFetch } from './lib/mock.js';
   import {
-    SCOPES, describeHalt, sessionLabel, matchesQuery, matchesScope,
-    pendingCount, formatTs, formatDuration
+    SCOPES, describeHalt, pathUnreadable, sessionLabel, matchesQuery,
+    matchesScope, pendingCount, formatTs, formatDuration
   } from './lib/events.js';
 
   // The favicon is set from JS, not from index.html. Assets referenced in
@@ -32,9 +34,11 @@
     halt:    'M6 4v8M10 4v8',
     allow:   'M3 8l3 3 6-6',
     deny:    'M4 4l8 8M12 4l-8 8',
+    close:   'M4 4l8 8M12 4l-8 8',
     stale:   'M3 8h10',
     analyze: 'M8 2.5l1.4 3.6L13 7.5l-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z',
-    panel:   'M2.5 3h11v10h-11zM6.5 3v10'
+    panel:   'M2.5 3h11v10h-11zM6.5 3v10',
+    policy:  'M4 2h5l3 3v9H4zM9 2v3h3M6 8h4M6 11h4'
   };
 
   const SIDEBAR_MIN = 160;
@@ -57,6 +61,7 @@
   $effect(() => {
     if (MOCK) {
       store.connection = 'live';
+      setPolicyTransport(mockPolicyFetch);
       return startMock(ingest, { degraded: DEGRADED });
     }
     connect();
@@ -123,9 +128,11 @@
     selectedId = null;
   }
 
+  // There is no session_ended event in the protocol, so a session is either
+  // holding something frozen or it is not. Exit status would come from the
+  // attachment channel, which does not exist yet.
   function sessionState(s) {
-    if (pendingCount(s.halts)) return 'pending';
-    return s.ended ? 'ended' : 'running';
+    return pendingCount(s.halts) ? 'pending' : 'running';
   }
 
   /** Jump to the oldest frozen call anywhere, across sessions. */
@@ -136,12 +143,12 @@
     selectedId = s.halts.find((h) => h.state === 'pending').notif_id;
   }
 
-  async function act(verdict) {
+  async function act(action) {
     const h = focused;
     if (!h || busy) return;
     busy = true;
-    if (MOCK) mockVerdict(ingest, h, verdict, note);
-    else await sendVerdict(h, verdict, note);
+    if (MOCK) mockVerdict(ingest, h, action, note);
+    else await sendVerdict(h, action, note);
     busy = false;
   }
 
@@ -154,7 +161,7 @@
 
   // Sidebar resize. Pointer events rather than mouse, so a trackpad drag and a
   // touch drag take the same path, and capture so the drag survives the
-  // pointer leaving the 5px handle.
+  // pointer leaving the handle.
   function startResize(e) {
     e.preventDefault();
     const move = (ev) => {
@@ -203,6 +210,12 @@
     <img class="logo" src={logo} alt="" />
     <h1 class="wordmark">Warden</h1>
     <span class="spacer"></span>
+
+    <button class="btn topbtn" aria-haspopup="dialog"
+            aria-expanded={policies.open} onclick={openPolicies}>
+      {@render icon('policy')}Policies
+    </button>
+
     <!-- Connected is the normal case and says nothing worth a badge. Only a
          connection that is not carrying halts is worth the operator's eye. -->
     {#if store.connection !== 'live'}
@@ -229,7 +242,7 @@
                 {#if n}<span class="sess-badge">{n}</span>{/if}
               </span>
               <span class="sess-meta">
-                {s.id}{#if s.ended} · exit {s.exit ?? '?'}{/if}
+                {s.halts.length} halt{s.halts.length === 1 ? '' : 's'}
               </span>
             </button>
           {/each}
@@ -262,14 +275,9 @@
           <section class="meta-head">
             <p class="cmd">{sessionLabel(session)}</p>
             <ul class="facts">
-              <li>{session.id}</li>
               {#if session.root_pid}<li>root pid <b>{session.root_pid}</b></li>{/if}
-              {#if session.startedTs}<li>started {formatTs(session.startedTs)}</li>{/if}
-              <li>
-                {#if session.ended}exited <b>{session.exit ?? '?'}</b>
-                {:else}<b>running</b>{/if}
-              </li>
               <li><b>{halts.length}</b> halt{halts.length === 1 ? '' : 's'}</li>
+              <li><b>{pendingCount(halts)}</b> frozen</li>
             </ul>
           </section>
 
@@ -282,7 +290,7 @@
                 {/each}
               </div>
               <input class="search" type="search" bind:value={query}
-                     placeholder="filter syscalls, paths, hosts, reasons…" />
+                     placeholder="filter syscalls, paths, reasons…" />
             </div>
 
             <div class="stream">
@@ -325,7 +333,10 @@
               <h2 class="dock-call">
                 {#if isFrozen}{@render icon('halt')}{/if}{focused.syscall}
               </h2>
-              <span class="dock-args">{focused.args.join('  ')}</span>
+              <span class="dock-args">
+                {#if focused.path}{focused.path}
+                {:else}<span class="dim">no path argument was resolved</span>{/if}
+              </span>
               <span class="spacer"></span>
               {#if isFrozen && pending.length > 1}
                 <span class="dock-meta">
@@ -362,8 +373,19 @@
                 {focused.reason ?? 'no rule matched this call'}
               </p>
 
+              {#if pathUnreadable(focused)}
+                <p class="dock-line">
+                  <span class="k">Path</span>
+                  <span class="dim">
+                    not resolved — the daemon could not read a path argument out
+                    of the target, which is itself grounds to stop the call
+                  </span>
+                </p>
+              {/if}
+
               <p class="dock-line mono">
-                <span class="k">Call</span>pid {focused.pid ?? '?'} · notif {focused.notif_id}
+                <span class="k">Call</span>session {focused.session} · pid
+                {focused.pid ?? '?'} · notif {focused.notif_id}
               </p>
 
               {#if !isFrozen}
@@ -413,3 +435,5 @@
     </main>
   </div>
 </div>
+
+<Policies {icon} />
