@@ -35,6 +35,13 @@ const cmsg = struct {
     const space_fd = data_off + std.mem.alignForward(usize, fd_len, @alignOf(usize)); // CMSG_SPACE
 };
 
+test cmsg {
+    // 64-bit CMSG_LEN/CMSG_SPACE offsets for passing one file descriptor.
+    try std.testing.expectEqual(@as(usize, 16), cmsg.data_off);
+    try std.testing.expectEqual(@as(usize, 20), cmsg.len_fd);
+    try std.testing.expectEqual(@as(usize, 24), cmsg.space_fd);
+}
+
 
 const AT_FDCWD: usize = @bitCast(@as(isize, linux.AT.FDCWD));
 
@@ -53,6 +60,15 @@ const AUDIT_ARCH: u32 = blk: {
     break :blk @as(u32, @intFromEnum(em)) | bit64 | le;
 };
 
+test AUDIT_ARCH {
+    // Matches the kernel's AUDIT_ARCH tag in seccomp_data.arch for this CPU.
+    try std.testing.expectEqual(@as(u32, switch (builtin.cpu.arch) {
+        .x86_64 => 0xC000_003E,
+        .aarch64 => 0xC000_00B7,
+        else => unreachable,
+    }), AUDIT_ARCH);
+}
+
 // ---------------------------------------------------------------------------
 // Name tables
 //
@@ -68,6 +84,13 @@ const AUDIT_ARCH: u32 = blk: {
 fn syscallNumber(name: []const u8) ?u32 {
     const sys = std.meta.stringToEnum(linux.SYS, name) orelse return null;
     return @intCast(@intFromEnum(sys));
+}
+
+test syscallNumber {
+    // Resolves syscall names against the current target's linux.SYS table.
+    if (builtin.cpu.arch == .aarch64) try std.testing.expectEqual(@as(?u32, 34), syscallNumber("mkdirat"));
+    if (builtin.cpu.arch == .x86_64) try std.testing.expectEqual(@as(?u32, 258), syscallNumber("mkdirat"));
+    try std.testing.expectEqual(@as(?u32, null), syscallNumber("not_a_syscall"));
 }
 
 const syscall_names: []const []const u8 = blk: {
@@ -129,6 +152,16 @@ fn nearestSyscall(name: []const u8) ?[]const u8 {
         if (best == null or cand.len < best.?.len) best = cand;
     }
     return best;
+}
+
+test nearestSyscall {
+    // Suggests same-family prefixes or single-character typos, staying quiet on unrelated names.
+    if (builtin.cpu.arch == .aarch64) {
+        try std.testing.expectEqualStrings("openat", nearestSyscall("open").?);
+        try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("fork"));
+    }
+    try std.testing.expectEqualStrings("connect", nearestSyscall("conect").?);
+    try std.testing.expectEqualStrings("mkdirat", nearestSyscall("mkdir").?);
 }
 
 /// A named flag. `mask` is the field it occupies, `value` what that field must
@@ -285,10 +318,29 @@ fn flagByName(name: []const u8) ?Flag {
     return flags_by_name.get(name);
 }
 
+test flagByName {
+    // Verifies O_* bitmasks and multi-bit O_ACCMODE matching (where O_RDONLY is zero).
+    const rdonly = flagByName("O_RDONLY").?;
+    const wronly = flagByName("O_WRONLY").?;
+    const ro_bits: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .RDONLY }));
+    const wo_bits: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY, .APPEND = true }));
+    try std.testing.expect(rdonly.holds(ro_bits));
+    try std.testing.expect(!rdonly.holds(wo_bits));
+    try std.testing.expect(wronly.holds(wo_bits));
+    try std.testing.expect(flagByName("O_APPEND").?.holds(wo_bits));
+}
+
 /// Named constant, or a plain integer literal, as a scalar operand.
 fn scalarByName(name: []const u8) ?u64 {
     const s = scalars_by_name.get(name) orelse return null;
     return s.value;
+}
+
+test scalarByName {
+    // Resolves named AF_* and SOCK_* integer constants from std.os.linux.
+    try std.testing.expectEqual(@as(?u64, linux.AF.INET), scalarByName("AF_INET"));
+    try std.testing.expectEqual(@as(?u64, linux.SOCK.STREAM), scalarByName("SOCK_STREAM"));
+    try std.testing.expectEqual(@as(?u64, null), scalarByName("AF_NOPE"));
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +434,33 @@ fn parsePolicy(gpa: std.mem.Allocator, src: []const u8, site: ?*ParseSite) !std.
         if (site) |sp| sp.* = .{ .line = diag.getLine(), .column = diag.getColumn() };
         return e;
     };
+}
+
+test parsePolicy {
+    // Copies strings out of the input slice and records line numbers on malformed JSON.
+    const gpa = std.testing.allocator;
+    const raw =
+        \\{"describe":"logs only","watchlist":[
+        \\  {"syscall":"openat","rules":[{"args":[{"arg":1,"kind":"path","op":"under","value":"/var/log"}]}]},
+        \\  {"syscall":"connect","reason":"no network"}
+        \\]}
+    ;
+    const owned = try gpa.dupe(u8, raw);
+    var parsed = try parsePolicy(gpa, owned, null);
+    defer parsed.deinit();
+    @memset(owned, 'x');
+    gpa.free(owned);
+
+    try std.testing.expectEqualStrings("logs only", parsed.value.describe);
+    try std.testing.expectEqual(Filter.allow, parsed.value.watchlist[1].filter);
+    try std.testing.expectEqual(@as(?[]const Rule, null), parsed.value.watchlist[1].rules);
+
+    var site: ParseSite = .{};
+    try std.testing.expectError(
+        error.UnknownField,
+        parsePolicy(gpa, "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\",\"filtr\":\"deny\"}]}", &site),
+    );
+    try std.testing.expect(site.line >= 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -892,6 +971,49 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
     };
 }
 
+test compile {
+    // Sorts watches by syscall number and collects every validation fault in one pass.
+    const gpa = std.testing.allocator;
+    const good_src =
+        \\{"describe":"rotates logs","watchlist":[
+        \\  {"syscall":"connect","reason":"no network"},
+        \\  {"syscall":"openat","rules":[{"args":[
+        \\    {"arg":1,"kind":"path","op":"under","value":"/var/log"},
+        \\    {"arg":2,"kind":"flags","op":"has_any","value":["O_WRONLY","O_APPEND"]}
+        \\  ]}]}
+        \\]}
+    ;
+    var parsed = try parsePolicy(gpa, good_src, null);
+    defer parsed.deinit();
+    var ok_faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &ok_faults);
+    defer prog.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), prog.watches.len);
+    try std.testing.expect(prog.watches[0].nr < prog.watches[1].nr);
+    try std.testing.expectEqual(@as(?*const Watch, null), prog.find(@intFromEnum(linux.SYS.write)));
+
+    const bad_src =
+        \\{"describe":"d","watchlist":[
+        \\  {"syscall":"conect"},
+        \\  {"syscall":"openat","rules":[{"args":[
+        \\    {"arg":1,"kind":"path","op":"under","value":"var/log"},
+        \\    {"arg":2,"kind":"flags","op":"has_any","value":["O_NOPE"]}
+        \\  ]}]},
+        \\  {"syscall":"execve","filter":"deny"}
+        \\]}
+    ;
+    var bad_parsed = try parsePolicy(gpa, bad_src, null);
+    defer bad_parsed.deinit();
+    var faults: Faults = .{};
+    try std.testing.expectError(error.InvalidPolicy, compile(gpa, bad_parsed.value, &faults));
+    try std.testing.expectEqual(@as(usize, 4), faults.len);
+    try std.testing.expectEqualStrings("watchlist[0].syscall", faults.path(0));
+    try std.testing.expectEqualStrings("watchlist[1].rules[0].args[0]", faults.path(1));
+    try std.testing.expectEqualStrings("watchlist[1].rules[0].args[1]", faults.path(2));
+    try std.testing.expectEqualStrings("watchlist[2].filter", faults.path(3));
+}
+
 // ---------------------------------------------------------------------------
 // Evaluation
 //
@@ -1024,6 +1146,14 @@ fn normalizePath(buf: []u8, path: []const u8) []const u8 {
     return buf[0..w];
 }
 
+test normalizePath {
+    // Collapses repeated slashes, ".", and ".." segments lexically.
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/a/b", normalizePath(&buf, "/a//b/"));
+    try std.testing.expectEqualStrings("/etc", normalizePath(&buf, "/a/../../etc"));
+    try std.testing.expectEqualStrings("../x", normalizePath(&buf, "../x"));
+}
+
 /// Shell-style glob. `*` and `?` do not cross a path separator, so
 /// "/var/log/*" does not reach into a subdirectory; `under` is how you say
 /// that deliberately.
@@ -1096,6 +1226,20 @@ fn addrHolds(op: Op, a: Addr, s: Subnet) bool {
     };
 }
 
+test addrInSubnet {
+    // Checks IPv4/IPv6 CIDR parsing and bitmask containment at subnet boundaries.
+    var faults: Faults = .{};
+    const slash12 = parseCidr("172.16.0.0/12", .{ .field = "test" }, &faults).?;
+    var inside = Addr{ .family = linux.AF.INET };
+    inside.bytes[0..4].* = .{ 172, 31, 0, 1 };
+    var outside = Addr{ .family = linux.AF.INET };
+    outside.bytes[0..4].* = .{ 172, 32, 0, 1 };
+    try std.testing.expect(addrInSubnet(inside, slash12));
+    try std.testing.expect(!addrInSubnet(outside, slash12));
+    try std.testing.expect(!addrInSubnet(.{ .family = linux.AF.INET6 }, slash12));
+    try std.testing.expectEqual(@as(?Subnet, null), parseCidr("10.0.0.0/99", .{ .field = "test" }, &faults));
+}
+
 fn checkHolds(c: Check, view: CallView) Match {
     return switch (c.kind) {
         .scalar, .fd => if (scalarHolds(c.op, view.args[c.arg], c.operand)) .yes else .no,
@@ -1156,6 +1300,28 @@ fn verdictFor(w: Watch, m: Match) Verdict {
 
 fn decide(w: Watch, view: CallView) Verdict {
     return verdictFor(w, entryMatches(w, view));
+}
+
+test decide {
+    // Unreadable/unknown arguments halt under both allow and deny filters.
+    const check = Check{ .arg = 1, .kind = .path, .op = .under, .operand = .{ .text = "/var/log" } };
+    const clause = Clause{ .checks = &.{check} };
+    var w = Watch{ .nr = 0, .syscall = "openat", .filter = .allow, .reason = null, .clauses = &.{clause}, .shows = 1 };
+
+    var known_in = CallView{ .args = @splat(0) };
+    known_in.paths[1] = "/var/log/syslog";
+    var known_out = CallView{ .args = @splat(0) };
+    known_out.paths[1] = "/var/log/../../etc/shadow";
+    const unreadable = CallView{ .args = @splat(0) };
+
+    try std.testing.expectEqual(Verdict.cont, decide(w, known_in));
+    try std.testing.expectEqual(Verdict.halt, decide(w, known_out));
+    try std.testing.expectEqual(Verdict.halt, decide(w, unreadable));
+
+    w.filter = .deny;
+    try std.testing.expectEqual(Verdict.halt, decide(w, known_in));
+    try std.testing.expectEqual(Verdict.cont, decide(w, known_out));
+    try std.testing.expectEqual(Verdict.halt, decide(w, unreadable));
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,6 +1704,23 @@ const Daemon = struct {
     }
 };
 
+test Daemon {
+    // Keeps kernel notification IDs internal while exposing JS-safe per-session notif_ids.
+    const kernel_id: u64 = 939990451395828796; // > 2^53, loses precision in JSON doubles
+    try std.testing.expect(@as(u64, @intFromFloat(@as(f64, @floatFromInt(kernel_id)))) != kernel_id);
+
+    var d = Daemon{ .io = undefined, .gpa = std.testing.allocator, .store = undefined };
+    var req = std.mem.zeroes(SECCOMP.notif);
+    req.id = kernel_id;
+    const watch = Watch{ .nr = 0, .syscall = "openat", .filter = .allow, .reason = null, .clauses = &.{}, .shows = null };
+    const call_id: u64 = 3;
+
+    try std.testing.expect(d.claim(1, call_id, req, watch, .{ .args = @splat(0) }));
+    try std.testing.expect(!d.decideHalt(1, kernel_id, true, null));
+    try std.testing.expect(d.decideHalt(1, call_id, true, null));
+    try std.testing.expectEqual(kernel_id, d.halts[0].kernel_id);
+}
+
 // ---------------------------------------------------------------------------
 // Policy store
 //
@@ -1765,6 +1948,20 @@ fn compileText(
     };
     gpa.destroy(faults);
     return prog;
+}
+
+test compileText {
+    // Hands caller-owned Faults back on validation errors and name mismatches.
+    const gpa = std.testing.allocator;
+    var out: Outcome = .{};
+    try std.testing.expectError(
+        error.InvalidPolicy,
+        compileText(gpa, "{\"name\":\"a\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}]}", "b", &out),
+    );
+    const f = out.faults.?;
+    defer gpa.destroy(f);
+    try std.testing.expectEqualStrings("b", out.name());
+    try std.testing.expectEqualStrings("name", f.path(0));
 }
 
 fn nowMs(io: std.Io) i64 {
@@ -2419,6 +2616,16 @@ fn formatAddr(a: Addr, buf: []u8) []const u8 {
     return w.buffered();
 }
 
+test formatAddr {
+    // Renders AF_INET, AF_UNIX, and unknown address families for UI display.
+    var buf: [64]u8 = undefined;
+    var v4 = Addr{ .family = linux.AF.INET, .port = 80 };
+    v4.bytes[0..4].* = .{ 93, 184, 216, 34 };
+    try std.testing.expectEqualStrings("93.184.216.34:80", formatAddr(v4, &buf));
+    try std.testing.expectEqualStrings("unix:/run/foo.sock", formatAddr(.{ .family = linux.AF.UNIX, .unix_path = "/run/foo.sock" }, &buf));
+    try std.testing.expectEqualStrings("family:99", formatAddr(.{ .family = 99 }, &buf));
+}
+
 fn readCStringAt(fd: i32, addr: u64, buf: []u8) ?[]const u8 {
     const page = std.heap.pageSize();
     var w: usize = 0;
@@ -2649,6 +2856,59 @@ fn assemble(gpa: std.mem.Allocator, prog: Program) AssembleError![]sock_filter {
     const end = try emitSearch(buf, preamble_len, prog.watches);
     std.debug.assert(end == len); // sizing and emission must agree exactly
     return buf;
+}
+
+test assemble {
+    // Emits ABI/x32 guards and a binary-search cBPF tree returning USER_NOTIF/ALLOW/KILL_PROCESS.
+    const eval = struct {
+        fn run(filter: []const sock_filter, arch: u32, nr: u32) u32 {
+            var d = std.mem.zeroes(SECCOMP.data);
+            d.arch = arch;
+            d.nr = @bitCast(nr);
+            const bytes = std.mem.asBytes(&d);
+            var acc: u32 = 0;
+            var pc: usize = 0;
+            while (pc < filter.len) {
+                const ins = filter[pc];
+                switch (ins.code) {
+                    BPF.LD | BPF.W | BPF.ABS => {
+                        acc = std.mem.readInt(u32, bytes[ins.k..][0..4], builtin.cpu.arch.endian());
+                        pc += 1;
+                    },
+                    BPF.JMP | BPF.JEQ | BPF.K => pc += 1 + if (acc == ins.k) ins.jt else ins.jf,
+                    BPF.JMP | BPF.JGT | BPF.K => pc += 1 + if (acc > ins.k) ins.jt else ins.jf,
+                    BPF.JMP | BPF.JGE | BPF.K => pc += 1 + if (acc >= ins.k) ins.jt else ins.jf,
+                    BPF.JMP | BPF.JA => pc += 1 + ins.k,
+                    BPF.RET | BPF.K => return ins.k,
+                    else => unreachable,
+                }
+            }
+            unreachable;
+        }
+    }.run;
+
+    const gpa = std.testing.allocator;
+    var parsed = try parsePolicy(gpa, "{\"describe\":\"t\",\"watchlist\":[{\"syscall\":\"openat\"},{\"syscall\":\"connect\"}]}", null);
+    defer parsed.deinit();
+    var faults: Faults = .{};
+    const prog = try compile(gpa, parsed.value, &faults);
+    defer prog.deinit();
+    const filter = try assemble(gpa, prog);
+    defer gpa.free(filter);
+
+    const openat_nr: u32 = @intFromEnum(linux.SYS.openat);
+    const connect_nr: u32 = @intFromEnum(linux.SYS.connect);
+    const write_nr: u32 = @intFromEnum(linux.SYS.write);
+
+    try std.testing.expectEqual(SECCOMP.RET.USER_NOTIF, eval(filter, AUDIT_ARCH, openat_nr));
+    try std.testing.expectEqual(SECCOMP.RET.USER_NOTIF, eval(filter, AUDIT_ARCH, connect_nr));
+    try std.testing.expectEqual(SECCOMP.RET.ALLOW, eval(filter, AUDIT_ARCH, write_nr));
+
+    const foreign_arch: u32 = if (AUDIT_ARCH == 0xC000_003E) 0xC000_00B7 else 0xC000_003E;
+    try std.testing.expectEqual(SECCOMP.RET.KILL_PROCESS, eval(filter, foreign_arch, openat_nr));
+    if (has_x32) {
+        try std.testing.expectEqual(SECCOMP.RET.KILL_PROCESS, eval(filter, AUDIT_ARCH, openat_nr | x32_syscall_bit));
+    }
 }
 
 fn sendFd(sock: i32, fd: i32) void {
@@ -3576,880 +3836,3 @@ fn superviseThread(d: *Daemon, session: u64, nfd: i32, ctl: i32, prog: Program, 
     }
 }
 
-test "AUDIT_ARCH matches the kernel's tag for this target" {
-    try std.testing.expectEqual(@as(u32, switch (builtin.cpu.arch) {
-        .x86_64 => 0xC000_003E, // AUDIT_ARCH_X86_64
-        .aarch64 => 0xC000_00B7, // AUDIT_ARCH_AARCH64
-        else => unreachable,
-    }), AUDIT_ARCH);
-}
-
-test "cmsg sizing matches CMSG_LEN/CMSG_SPACE for one fd" {
-    // What the C macros produce on a 64-bit target, where CMSG_ALIGN is 8.
-    try std.testing.expectEqual(@as(usize, 16), cmsg.data_off);
-    try std.testing.expectEqual(@as(usize, 20), cmsg.len_fd);
-    try std.testing.expectEqual(@as(usize, 24), cmsg.space_fd);
-}
-
-test "syscall names resolve against the target ABI" {
-    try std.testing.expectEqual(@as(?u32, @intFromEnum(linux.SYS.mkdirat)), syscallNumber("mkdirat"));
-    try std.testing.expectEqual(@as(?u32, @intFromEnum(linux.SYS.openat)), syscallNumber("openat"));
-    try std.testing.expectEqual(@as(?u32, null), syscallNumber("not_a_syscall"));
-    // The number is the target's, not x86_64's: arm64 mkdirat is 34, not 258.
-    if (builtin.cpu.arch == .aarch64) try std.testing.expectEqual(@as(?u32, 34), syscallNumber("mkdirat"));
-    if (builtin.cpu.arch == .x86_64) try std.testing.expectEqual(@as(?u32, 258), syscallNumber("mkdirat"));
-}
-
-test "flag table agrees with the stdlib bit layout" {
-    // Cross-check every generated bit against what linux.O actually produces,
-    // so the table cannot drift from the struct it was generated from.
-    const append = flagByName("O_APPEND").?;
-    try std.testing.expectEqual(@as(u64, @as(u32, @bitCast(linux.O{ .APPEND = true }))), append.mask);
-    try std.testing.expectEqual(append.mask, append.value);
-
-    const cloexec = flagByName("O_CLOEXEC").?;
-    try std.testing.expectEqual(@as(u64, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))), cloexec.mask);
-
-    try std.testing.expectEqual(@as(?Flag, null), flagByName("O_NOPE"));
-}
-
-test "accmode is a masked field, not a bit" {
-    const rdonly = flagByName("O_RDONLY").?;
-    const wronly = flagByName("O_WRONLY").?;
-    const rdwr = flagByName("O_RDWR").?;
-
-    // All three share the accmode field as their mask.
-    try std.testing.expectEqual(rdonly.mask, wronly.mask);
-    try std.testing.expectEqual(rdonly.mask, rdwr.mask);
-    try std.testing.expectEqual(@as(u64, 0), rdonly.value);
-
-    // O_RDONLY is zero, so a plain `arg & bit` test could never see it. Under
-    // mask/value it reads correctly, and does not falsely match a write.
-    const ro: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .RDONLY }));
-    const wo: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY, .APPEND = true }));
-    try std.testing.expect(rdonly.holds(ro));
-    try std.testing.expect(!rdonly.holds(wo));
-    try std.testing.expect(wronly.holds(wo));
-    try std.testing.expect(flagByName("O_APPEND").?.holds(wo));
-    try std.testing.expect(!flagByName("O_TRUNC").?.holds(wo));
-}
-
-test "named scalars resolve" {
-    try std.testing.expectEqual(@as(?u64, linux.AF.INET), scalarByName("AF_INET"));
-    try std.testing.expectEqual(@as(?u64, linux.AF.UNIX), scalarByName("AF_UNIX"));
-    try std.testing.expectEqual(@as(?u64, linux.SOCK.STREAM), scalarByName("SOCK_STREAM"));
-    try std.testing.expectEqual(@as(?u64, null), scalarByName("AF_NOPE"));
-}
-
-// The readme's worked example, as a policy author would copy it. Kept literal
-// so the spec and the parser cannot drift apart without a test failing.
-const example_policy =
-    \\{
-    \\  "describe": "Rotates logs. Only touches files under /var/log, execs only the toolchain, opens no sockets.",
-    \\  "watchlist": [
-    \\    {
-    \\      "syscall": "openat",
-    \\      "filter": "allow",
-    \\      "reason": "log files only",
-    \\      "rules": [
-    \\        { "args": [
-    \\            { "arg": 1, "kind": "path",  "op": "under",   "value": "/var/log" },
-    \\            { "arg": 2, "kind": "flags", "op": "has_any", "value": ["O_WRONLY", "O_APPEND"] }
-    \\        ] }
-    \\      ]
-    \\    },
-    \\    {
-    \\      "syscall": "execve",
-    \\      "filter": "allow",
-    \\      "reason": "only the rotation toolchain should exec",
-    \\      "rules": [
-    \\        { "args": [ { "arg": 0, "kind": "path", "op": "eq", "value": "/usr/bin/gzip" } ] }
-    \\      ]
-    \\    },
-    \\    { "syscall": "connect", "reason": "no network expected" }
-    \\  ]
-    \\}
-;
-
-test "parses the readme example" {
-    var parsed = try parsePolicy(std.testing.allocator, example_policy, null);
-    defer parsed.deinit();
-    const pol = parsed.value;
-
-    try std.testing.expectEqual(@as(usize, 3), pol.watchlist.len);
-    try std.testing.expect(std.mem.startsWith(u8, pol.describe, "Rotates logs."));
-
-    const openat = pol.watchlist[0];
-    try std.testing.expectEqualStrings("openat", openat.syscall);
-    try std.testing.expectEqual(Filter.allow, openat.filter);
-    try std.testing.expectEqualStrings("log files only", openat.reason.?);
-    try std.testing.expectEqual(@as(usize, 1), openat.rules.?.len);
-
-    // Predicates within one rule are ANDed: path under /var/log AND write flags.
-    const preds = openat.rules.?[0].args;
-    try std.testing.expectEqual(@as(usize, 2), preds.len);
-    try std.testing.expectEqual(@as(u8, 1), preds[0].arg);
-    try std.testing.expectEqual(Kind.path, preds[0].kind);
-    try std.testing.expectEqual(Op.under, preds[0].op);
-    try std.testing.expectEqualStrings("/var/log", preds[0].value.string);
-
-    try std.testing.expectEqual(Kind.flags, preds[1].kind);
-    try std.testing.expectEqual(Op.has_any, preds[1].op);
-    try std.testing.expectEqual(@as(usize, 2), preds[1].value.array.items.len);
-    try std.testing.expectEqualStrings("O_WRONLY", preds[1].value.array.items[0].string);
-
-    // A bare entry: no rules means every occurrence halts, filter defaults.
-    const connect = pol.watchlist[2];
-    try std.testing.expectEqualStrings("connect", connect.syscall);
-    try std.testing.expectEqual(Filter.allow, connect.filter);
-    try std.testing.expectEqual(@as(?[]const Rule, null), connect.rules);
-}
-
-test "policy strings outlive the source buffer" {
-    const gpa = std.testing.allocator;
-    const src = try gpa.dupe(u8, example_policy);
-    var parsed = try parsePolicy(gpa, src, null);
-    defer parsed.deinit();
-    @memset(src, 'x'); // scribble on it before freeing, to catch aliasing
-    gpa.free(src);
-
-    // If the parser had aliased src, these would now be garbage.
-    try std.testing.expect(std.mem.startsWith(u8, parsed.value.describe, "Rotates logs."));
-    try std.testing.expectEqualStrings("openat", parsed.value.watchlist[0].syscall);
-    try std.testing.expectEqualStrings("/var/log", parsed.value.watchlist[0].rules.?[0].args[0].value.string);
-}
-
-test "malformed policies are rejected, with a location" {
-    const gpa = std.testing.allocator;
-    const cases = .{
-        // A misspelled key must not silently take the default.
-        .{ "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\",\"filtr\":\"deny\"}]}", error.UnknownField },
-        .{ "{\"describe\":\"d\",\"watchlist\":[],\"describe\":\"e\"}", error.DuplicateField },
-        .{ "{\"watchlist\":[]}", error.MissingField },
-        .{ "{\"describe\":\"d\"}", error.MissingField },
-        // An op or kind that is not in the spec at all.
-        .{ "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\",\"filter\":\"maybe\"}]}", error.InvalidEnumTag },
-        .{ "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":0,\"kind\":\"sclar\",\"op\":\"eq\",\"value\":1}]}]}]}", error.InvalidEnumTag },
-        .{ "{\"describe\": ", error.UnexpectedEndOfInput },
-    };
-    inline for (cases) |c| {
-        var site: ParseSite = .{};
-        try std.testing.expectError(c[1], parsePolicy(gpa, c[0], &site));
-        try std.testing.expect(site.line >= 1);
-    }
-}
-
-/// A one-entry policy around `entry`, for the rejection cases below.
-fn oneEntry(comptime entry: []const u8) []const u8 {
-    return "{\"describe\":\"d\",\"watchlist\":[" ++ entry ++ "]}";
-}
-
-/// The policy is refused, and some fault matches `needle` in its path or its
-/// message. Which fault it is does not matter here; the one-pass test below is
-/// where the exact paths are the point.
-fn expectFault(src: []const u8, needle: []const u8) !void {
-    const gpa = std.testing.allocator;
-    var parsed = try parsePolicy(gpa, src, null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    try std.testing.expectError(error.InvalidPolicy, compile(gpa, parsed.value, &faults));
-    for (0..faults.len) |i| {
-        if (std.mem.indexOf(u8, faults.message(i), needle) != null) return;
-        if (std.mem.indexOf(u8, faults.path(i), needle) != null) return;
-    }
-    std.debug.print("\n  wanted a fault containing: {s}\n", .{needle});
-    for (0..faults.len) |i|
-        std.debug.print("  got: {s}: {s}\n", .{ faults.path(i), faults.message(i) });
-    return error.TestExpectedFault;
-}
-
-test "compiles the readme example" {
-    const gpa = std.testing.allocator;
-    var parsed = try parsePolicy(gpa, example_policy, null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    const prog = try compile(gpa, parsed.value, &faults);
-    defer prog.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), prog.watches.len);
-
-    // Sorted by number, not by the order they were written.
-    for (prog.watches[1..], 1..) |w, i| try std.testing.expect(prog.watches[i - 1].nr < w.nr);
-
-    const openat = prog.find(@intFromEnum(linux.SYS.openat)).?;
-    try std.testing.expectEqualStrings("openat", openat.syscall);
-    try std.testing.expectEqual(Filter.allow, openat.filter);
-    try std.testing.expectEqual(@as(usize, 1), openat.clauses.len);
-
-    // Names are gone: the path is text, the flags are resolved masks.
-    const checks = openat.clauses[0].checks;
-    try std.testing.expectEqualStrings("/var/log", checks[0].operand.text);
-    try std.testing.expectEqual(@as(usize, 2), checks[1].operand.flags.len);
-    try std.testing.expectEqual(flagByName("O_WRONLY").?.mask, checks[1].operand.flags[0].mask);
-    try std.testing.expectEqual(flagByName("O_APPEND").?.value, checks[1].operand.flags[1].value);
-
-    // An entry with no rules compiles to no clauses: every call halts.
-    const connect = prog.find(@intFromEnum(linux.SYS.connect)).?;
-    try std.testing.expectEqual(@as(usize, 0), connect.clauses.len);
-    try std.testing.expectEqualStrings("no network expected", connect.reason.?);
-
-    // A call nobody watches is absent, which is what passes in-kernel.
-    try std.testing.expectEqual(@as(?*const Watch, null), prog.find(@intFromEnum(linux.SYS.write)));
-}
-
-test "the program owns its strings" {
-    const gpa = std.testing.allocator;
-    var faults: Faults = .{};
-    const prog = blk: {
-        var parsed = try parsePolicy(gpa, example_policy, null);
-        defer parsed.deinit(); // policy text is gone before the program is used
-        break :blk try compile(gpa, parsed.value, &faults);
-    };
-    defer prog.deinit();
-    try std.testing.expectEqualStrings("openat", prog.find(@intFromEnum(linux.SYS.openat)).?.syscall);
-    try std.testing.expect(std.mem.startsWith(u8, prog.describe, "Rotates logs."));
-}
-
-test "policies that cannot mean what they say are refused" {
-    // A call this target does not have. Naming it beats dropping the entry.
-    try expectFault(oneEntry("{\"syscall\":\"frobnicate\"}"), "no syscall \"frobnicate\"");
-
-    // An entry that parses but could never fire.
-    try expectFault(oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[]}]}"), "match every call");
-
-    // A policy that governs nothing, and one the AI would be told nothing about.
-    try expectFault("{\"describe\":\"d\",\"watchlist\":[]}", "watchlist");
-    try expectFault("{\"describe\":\"\",\"watchlist\":[{\"syscall\":\"openat\"}]}", "describe");
-
-    // The name is a command-line handle and a filename.
-    try expectFault("{\"name\":\"My Policy\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}]}", "lower-case");
-    try expectFault("{\"name\":\"../etc/passwd\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}]}", "lower-case");
-
-    // Out of range register slot.
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":6,\"kind\":\"scalar\",\"op\":\"eq\",\"value\":1}]}]}"),
-        "args 0-5",
-    );
-
-    // Ops are grouped by kind: a path op on a scalar is meaningless.
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":0,\"kind\":\"scalar\",\"op\":\"under\",\"value\":1}]}]}"),
-        "does not apply to kind",
-    );
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":0,\"kind\":\"flags\",\"op\":\"eq\",\"value\":[\"O_APPEND\"]}]}]}"),
-        "does not apply to kind",
-    );
-
-    // Operand shapes.
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":2,\"kind\":\"flags\",\"op\":\"has_any\",\"value\":[\"O_NOPE\"]}]}]}"),
-        "unknown flag \"O_NOPE\"",
-    );
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":2,\"kind\":\"flags\",\"op\":\"has_any\",\"value\":\"O_APPEND\"}]}]}"),
-        "wants a list of flag names",
-    );
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":1,\"kind\":\"path\",\"op\":\"eq\",\"value\":7}]}]}"),
-        "path wants a string",
-    );
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":0,\"kind\":\"scalar\",\"op\":\"in\",\"value\":[]}]}]}"),
-        "empty list never matches",
-    );
-    try expectFault(
-        oneEntry("{\"syscall\":\"socket\",\"rules\":[{\"args\":[{\"arg\":0,\"kind\":\"scalar\",\"op\":\"eq\",\"value\":\"AF_NOPE\"}]}]}"),
-        "unknown constant \"AF_NOPE\"",
-    );
-
-    // "under var/log" would resolve against nothing and never fire.
-    try expectFault(
-        oneEntry("{\"syscall\":\"openat\",\"rules\":[{\"args\":[{\"arg\":1,\"kind\":\"path\",\"op\":\"under\",\"value\":\"var/log\"}]}]}"),
-        "must be absolute",
-    );
-
-    // Two entries for one call have no defined precedence.
-    try expectFault(
-        "{\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}," ++
-            "{\"syscall\":\"openat\",\"filter\":\"deny\",\"rules\":[{\"args\":" ++
-            "[{\"arg\":0,\"kind\":\"scalar\",\"op\":\"eq\",\"value\":1}]}]}]}",
-        "already watched at watchlist[0]",
-    );
-}
-
-test "every fault in one pass, each addressed to the field that caused it" {
-    const gpa = std.testing.allocator;
-    // Four separate mistakes across three entries, one of them in an entry
-    // that also failed to resolve: an author fixing these should see all four
-    // on one save, and the UI should be able to paint each onto its own row.
-    const src =
-        \\{"describe":"d","watchlist":[
-        \\  {"syscall":"conect"},
-        \\  {"syscall":"openat","rules":[{"args":[
-        \\    {"arg":1,"kind":"path","op":"under","value":"var/log"},
-        \\    {"arg":2,"kind":"flags","op":"has_any","value":["O_NOPE"]}
-        \\  ]}]},
-        \\  {"syscall":"execve","filter":"deny"}
-        \\]}
-    ;
-    var parsed = try parsePolicy(gpa, src, null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    try std.testing.expectError(error.InvalidPolicy, compile(gpa, parsed.value, &faults));
-
-    const want = [_][]const u8{
-        "watchlist[0].syscall",
-        "watchlist[1].rules[0].args[0]",
-        "watchlist[1].rules[0].args[1]",
-        "watchlist[2].filter",
-    };
-    try std.testing.expectEqual(want.len, faults.len);
-    for (want, 0..) |path, i| try std.testing.expectEqualStrings(path, faults.path(i));
-
-    // The location is the path, so it is not repeated in the prose.
-    for (0..faults.len) |i|
-        try std.testing.expect(std.mem.indexOf(u8, faults.message(i), "watchlist[1]") == null);
-}
-
-test "a refused policy hands its faults to the caller, not to the allocator" {
-    const gpa = std.testing.allocator;
-    // The API answers every failure with errors[], so the Faults compileText
-    // fills has to outlive it. Reading a message back is the whole contract.
-    var outcome: Outcome = .{};
-    try std.testing.expectError(error.InvalidPolicy, compileText(
-        gpa,
-        "{\"name\":\"broken\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"conect\"}]}",
-        null,
-        &outcome,
-    ));
-    // A refusal still says which policy it was about, even though nothing
-    // about it compiled.
-    try std.testing.expectEqualStrings("broken", outcome.name());
-    const f = outcome.faults.?;
-    defer gpa.destroy(f);
-    try std.testing.expectEqual(@as(usize, 1), f.len);
-    try std.testing.expectEqualStrings("watchlist[0].syscall", f.path(0));
-    try std.testing.expect(std.mem.indexOf(u8, f.message(0), "did you mean") != null);
-
-    // A document that does not parse has no field to blame, so the path is
-    // empty and the UI reports it against the policy as a whole. It arrives as
-    // InvalidPolicy like every other refusal: the caller renders errors[]
-    // either way, and a std.json error tag is not something it can act on.
-    var torn: Outcome = .{};
-    try std.testing.expectError(error.InvalidPolicy, compileText(gpa, "{\"describe\":", null, &torn));
-    const t = torn.faults.?;
-    defer gpa.destroy(t);
-    try std.testing.expectEqualStrings("", t.path(0));
-
-    // A name in the body that disagrees with the address it was PUT to.
-    var wrong: Outcome = .{};
-    try std.testing.expectError(error.InvalidPolicy, compileText(
-        gpa,
-        "{\"name\":\"a\",\"describe\":\"d\",\"watchlist\":[{\"syscall\":\"openat\"}]}",
-        "b",
-        &wrong,
-    ));
-    const x = wrong.faults.?;
-    defer gpa.destroy(x);
-    try std.testing.expectEqualStrings("name", x.path(0));
-}
-
-test "named constants and negative literals resolve as operands" {
-    const gpa = std.testing.allocator;
-    const src = oneEntry(
-        \\{"syscall":"socket","rules":[{"args":[
-        \\  {"arg":0,"kind":"scalar","op":"eq","value":"AF_INET"},
-        \\  {"arg":1,"kind":"scalar","op":"in","value":["SOCK_STREAM","SOCK_DGRAM"]},
-        \\  {"arg":2,"kind":"fd","op":"eq","value":-100}
-        \\]}]}
-    );
-    var parsed = try parsePolicy(gpa, src, null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    const prog = try compile(gpa, parsed.value, &faults);
-    defer prog.deinit();
-
-    const checks = prog.watches[0].clauses[0].checks;
-    try std.testing.expectEqual(@as(u64, linux.AF.INET), checks[0].operand.int);
-    try std.testing.expectEqual(@as(u64, linux.SOCK.STREAM), checks[1].operand.ints[0]);
-    try std.testing.expectEqual(@as(u64, linux.SOCK.DGRAM), checks[1].operand.ints[1]);
-    // AT_FDCWD arrives in the register as a sign-extended u64, so that is how
-    // a negative literal has to be stored to ever compare equal.
-    try std.testing.expectEqual(@as(u64, @bitCast(@as(i64, -100))), checks[2].operand.int);
-}
-
-test "unresolved syscalls suggest the nearest real name" {
-    // A wrong name for the right idea: arm64 has openat, not open.
-    if (builtin.cpu.arch == .aarch64) {
-        try std.testing.expectEqualStrings("openat", nearestSyscall("open").?);
-    }
-    // Family members: the name is a prefix of the real call.
-    try std.testing.expectEqualStrings("mkdirat", nearestSyscall("mkdir").?);
-    try std.testing.expectEqualStrings("execve", nearestSyscall("execv").?);
-    // Several recv* calls qualify equally; any of them is a useful nudge.
-    try std.testing.expect(std.mem.startsWith(u8, nearestSyscall("recv").?, "recv"));
-    // Single slips, including a transposition.
-    try std.testing.expectEqualStrings("connect", nearestSyscall("conect").?);
-    try std.testing.expectEqualStrings("ptrace", nearestSyscall("ptraec").?);
-    // Nothing plausibly the same call. Silence beats naming an unrelated one:
-    // fork's real replacement on arm64 is clone, which no string metric will find.
-    if (builtin.cpu.arch == .aarch64) {
-        try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("fork"));
-    }
-    try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("frobnicate"));
-    try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("xy"));
-
-    try expectFault(oneEntry("{\"syscall\":\"conect\"}"), "did you mean \"connect\"?");
-}
-
-test "edit distance" {
-    try std.testing.expectEqual(@as(usize, 0), editDistance("openat", "openat", 2));
-    try std.testing.expectEqual(@as(usize, 2), editDistance("open", "openat", 2));
-    try std.testing.expectEqual(@as(usize, 1), editDistance("conect", "connect", 2));
-    try std.testing.expectEqual(@as(usize, 1), editDistance("ptraec", "ptrace", 2));
-    // Past the cap it only has to report "too far", not the true distance.
-    try std.testing.expect(editDistance("open", "socketpair", 2) > 2);
-}
-
-// ---------------------------------------------------------------------------
-// Filter tests
-//
-// Enough of the cBPF machine to run a seccomp filter: word loads from
-// seccomp_data, immediate compares, returns. Running the real filter against
-// synthetic calls is the only way to check it without root, a fork, and a
-// kernel, so the assembler is tested against its own semantics rather than
-// against a picture of the instructions it emitted.
-
-const Run = struct { ret: u32, steps: usize };
-
-fn runFilter(filter: []const sock_filter, data: SECCOMP.data) Run {
-    const bytes = std.mem.asBytes(&data);
-    var acc: u32 = 0;
-    var pc: usize = 0;
-    var steps: usize = 0;
-    while (true) {
-        if (pc >= filter.len) @panic("ran off the end of the filter");
-        steps += 1;
-        if (steps > BPF.MAXINSNS) @panic("filter did not terminate");
-        const in = filter[pc];
-        switch (in.code) {
-            BPF.LD | BPF.W | BPF.ABS => {
-                acc = std.mem.readInt(u32, bytes[in.k..][0..4], builtin.cpu.arch.endian());
-                pc += 1;
-            },
-            BPF.JMP | BPF.JEQ | BPF.K => pc += 1 + if (acc == in.k) in.jt else in.jf,
-            BPF.JMP | BPF.JGT | BPF.K => pc += 1 + if (acc > in.k) in.jt else in.jf,
-            BPF.JMP | BPF.JGE | BPF.K => pc += 1 + if (acc >= in.k) in.jt else in.jf,
-            BPF.JMP | BPF.JA => pc += 1 + in.k,
-            BPF.RET | BPF.K => return .{ .ret = in.k, .steps = steps },
-            else => @panic("interpreter does not implement this opcode"),
-        }
-    }
-}
-
-fn callOf(nr: u32) SECCOMP.data {
-    var d = std.mem.zeroes(SECCOMP.data);
-    d.nr = @intCast(nr);
-    d.arch = AUDIT_ARCH;
-    return d;
-}
-
-/// A policy watching exactly `names`, for building filters in tests.
-fn policyWatching(buf: []u8, names: []const []const u8) []const u8 {
-    const head = "{\"describe\":\"t\",\"watchlist\":[";
-    @memcpy(buf[0..head.len], head);
-    var w: usize = head.len;
-    for (names, 0..) |n, i| {
-        const part = std.fmt.bufPrint(buf[w..], "{s}{{\"syscall\":\"{s}\"}}", .{
-            if (i == 0) "" else ",",
-            n,
-        }) catch unreachable;
-        w += part.len;
-    }
-    buf[w] = ']';
-    buf[w + 1] = '}';
-    return buf[0 .. w + 2];
-}
-
-fn buildFilter(gpa: std.mem.Allocator, names: []const []const u8) !struct { Program, []sock_filter } {
-    var buf: [16384]u8 = undefined;
-    var parsed = try parsePolicy(gpa, policyWatching(&buf, names), null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    const prog = try compile(gpa, parsed.value, &faults);
-    errdefer prog.deinit();
-    return .{ prog, try assemble(gpa, prog) };
-}
-
-test "the filter notifies on exactly the watchlist" {
-    const gpa = std.testing.allocator;
-    const names = [_][]const u8{
-        "openat", "execve", "execveat", "connect", "socket",
-        "bind",   "ptrace", "mkdirat",  "sendto",  "clone",
-    };
-    const prog, const filter = try buildFilter(gpa, &names);
-    defer prog.deinit();
-    defer gpa.free(filter);
-
-    // Every syscall number the target has, checked against the watchlist. This
-    // is the property that matters: the tree and the list agree everywhere.
-    for (0..600) |n| {
-        const nr: u32 = @intCast(n);
-        const want: u32 = if (prog.find(nr) != null) SECCOMP.RET.USER_NOTIF else SECCOMP.RET.ALLOW;
-        const got = runFilter(filter, callOf(nr));
-        if (got.ret != want) {
-            std.debug.print("\n  nr={d}: filter said 0x{x}, watchlist says 0x{x}\n", .{ nr, got.ret, want });
-            return error.TestUnexpectedResult;
-        }
-    }
-}
-
-test "a filter with no watches still guards the ABI" {
-    const gpa = std.testing.allocator;
-    // compile() refuses an empty watchlist now, so this goes at the assembler
-    // directly: with no search tree to emit, the arch guard and the trailing
-    // allow still have to stand on their own.
-    const arena = try gpa.create(std.heap.ArenaAllocator);
-    arena.* = .init(gpa);
-    const prog: Program = .{ .arena = arena, .describe = "t", .watches = &.{} };
-    defer prog.deinit();
-
-    const filter = try assemble(gpa, prog);
-    defer gpa.free(filter);
-    for ([_]u32{ 0, 34, 56, 221, 599 }) |nr|
-        try std.testing.expectEqual(SECCOMP.RET.ALLOW, runFilter(filter, callOf(nr)).ret);
-}
-
-test "a foreign ABI is killed, not trusted" {
-    const gpa = std.testing.allocator;
-    const prog, const filter = try buildFilter(gpa, &[_][]const u8{"openat"});
-    defer prog.deinit();
-    defer gpa.free(filter);
-
-    // The watched call under another ABI, where that number means something
-    // else entirely.
-    var foreign = callOf(@intFromEnum(linux.SYS.openat));
-    foreign.arch = if (AUDIT_ARCH == 0xC000_003E) 0xC000_00B7 else 0xC000_003E;
-    try std.testing.expectEqual(SECCOMP.RET.KILL_PROCESS, runFilter(filter, foreign).ret);
-
-    // And the x32 ABI, which reports the same arch as x86_64.
-    if (has_x32) {
-        var x32 = callOf(@intFromEnum(linux.SYS.openat) | x32_syscall_bit);
-        x32.arch = AUDIT_ARCH;
-        try std.testing.expectEqual(SECCOMP.RET.KILL_PROCESS, runFilter(filter, x32).ret);
-    }
-}
-
-test "rejecting an unwatched call stays cheap as the watchlist grows" {
-    const gpa = std.testing.allocator;
-    // Take a wide spread of real names off this target.
-    var names: [128][]const u8 = undefined;
-    for (0..names.len) |i| names[i] = syscall_names[i * (syscall_names.len / names.len)];
-
-    const prog, const filter = try buildFilter(gpa, &names);
-    defer prog.deinit();
-    defer gpa.free(filter);
-
-    // log2(128) is 7, so a handful of compares per level and nothing like the
-    // 128 a linear chain would walk.
-    var worst: usize = 0;
-    for (0..600) |n| worst = @max(worst, runFilter(filter, callOf(@intCast(n))).steps);
-    try std.testing.expect(worst <= 5 * std.math.log2_int_ceil(usize, names.len + 1) + preamble_len);
-}
-
-test "the whole syscall table compiles and stays correct" {
-    const gpa = std.testing.allocator;
-    var names: [512][]const u8 = undefined;
-    var n: usize = 0;
-    for (syscall_names) |cand| {
-        if (n == names.len) break;
-        if (syscallNumber(cand) == null) continue;
-        names[n] = cand;
-        n += 1;
-    }
-    const built = buildFilter(gpa, names[0..n]);
-    if (built) |ok| {
-        const prog, const filter = ok;
-        defer prog.deinit();
-        defer gpa.free(filter);
-        // If it did fit, it still has to be correct.
-        for (0..600) |i| {
-            const nr: u32 = @intCast(i);
-            const want: u32 = if (prog.find(nr) != null) SECCOMP.RET.USER_NOTIF else SECCOMP.RET.ALLOW;
-            try std.testing.expectEqual(want, runFilter(filter, callOf(nr)).ret);
-        }
-    } else |e| {
-        // Only MAXINSNS can turn it down now; the 8-bit jump ceiling is gone.
-        try std.testing.expectEqual(error.WatchlistTooLarge, e);
-    }
-}
-
-fn viewOf(args: [6]u64, path: ?[]const u8) CallView {
-    var v = CallView{ .args = args };
-    v.paths[1] = path;
-    return v;
-}
-
-test "path predicates hold at the boundary and after traversal" {
-    // The prefix bug: /var/logger is not under /var/log.
-    try std.testing.expect(pathHolds(.under, "/var/log/syslog", "/var/log"));
-    try std.testing.expect(pathHolds(.under, "/var/log", "/var/log"));
-    try std.testing.expect(!pathHolds(.under, "/var/logger/x", "/var/log"));
-
-    // Traversal, which is the whole reason paths are normalised first.
-    try std.testing.expect(!pathHolds(.under, "/var/log/../../etc/shadow", "/var/log"));
-    try std.testing.expect(pathHolds(.under, "/var/log/../log/syslog", "/var/log"));
-    try std.testing.expect(!pathHolds(.not_under, "/var/log/./a//b", "/var/log"));
-
-    // eq compares the normalised path, so these are the same file.
-    try std.testing.expect(pathHolds(.eq, "/usr//bin/./gzip", "/usr/bin/gzip"));
-
-    // glob does not cross a separator; under is how you say "and below".
-    try std.testing.expect(pathHolds(.glob, "/var/log/syslog.1", "/var/log/*"));
-    try std.testing.expect(!pathHolds(.glob, "/var/log/nginx/access", "/var/log/*"));
-    try std.testing.expect(pathHolds(.glob, "/var/log/a.log", "/var/log/*.log"));
-}
-
-test "CIDR parses v4 and v6, and rejects nonsense" {
-    var faults: Faults = .{};
-    const loc: Loc = .{ .field = "test" };
-
-    const v4 = parseCidr("10.0.0.0/8", loc, &faults).?;
-    try std.testing.expectEqual(@as(u16, linux.AF.INET), v4.family);
-    try std.testing.expectEqual(@as(u8, 8), v4.prefix_len);
-    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 0 }, v4.net[0..4]);
-
-    // A bare address with no "/" is the narrowest possible subnet: itself.
-    const host = parseCidr("192.168.1.1", loc, &faults).?;
-    try std.testing.expectEqual(@as(u8, 32), host.prefix_len);
-
-    const v6 = parseCidr("::1/128", loc, &faults).?;
-    try std.testing.expectEqual(@as(u16, linux.AF.INET6), v6.family);
-    try std.testing.expectEqual(@as(u8, 128), v6.prefix_len);
-
-    try std.testing.expectEqual(@as(?Subnet, null), parseCidr("not-an-address", loc, &faults));
-    try std.testing.expectEqual(@as(?Subnet, null), parseCidr("10.0.0.0/99", loc, &faults));
-    try std.testing.expect(faults.len == 2);
-}
-
-test "addr containment holds at the subnet boundary" {
-    var faults: Faults = .{};
-    const loc: Loc = .{ .field = "test" };
-    const loopback8 = parseCidr("127.0.0.0/8", loc, &faults).?;
-
-    // /8 fixes only the first octet, so the entire 127.x.x.x range is inside —
-    // that generosity is the point of loopback being a /8 and not a /32.
-    const in_range = Addr{ .family = linux.AF.INET, .bytes = .{ 127, 1, 0, 1 } ++ .{0} ** 12 };
-    const out_of_range = Addr{ .family = linux.AF.INET, .bytes = .{ 128, 0, 0, 1 } ++ .{0} ** 12 };
-    try std.testing.expect(addrInSubnet(in_range, loopback8));
-    try std.testing.expect(!addrInSubnet(out_of_range, loopback8));
-
-    // A family mismatch is a miss, not a crash: a v4 address was read fine,
-    // it just is not what a v6 subnet is about.
-    const v6_addr = Addr{ .family = linux.AF.INET6 };
-    try std.testing.expect(!addrInSubnet(v6_addr, loopback8));
-
-    // A prefix that does not land on a byte boundary still has to mask the
-    // partial byte, not just compare whole bytes.
-    const slash12 = parseCidr("172.16.0.0/12", loc, &faults).?;
-    const inside = Addr{ .family = linux.AF.INET, .bytes = .{ 172, 31, 0, 1 } ++ .{0} ** 12 };
-    const outside = Addr{ .family = linux.AF.INET, .bytes = .{ 172, 32, 0, 1 } ++ .{0} ** 12 };
-    try std.testing.expect(addrInSubnet(inside, slash12));
-    try std.testing.expect(!addrInSubnet(outside, slash12));
-
-    try std.testing.expect(addrHolds(.not_in_subnet, out_of_range, loopback8));
-    try std.testing.expect(!addrHolds(.not_in_subnet, in_range, loopback8));
-}
-
-test "formatAddr renders v4, v6, unix, and unknown families" {
-    var buf: [128]u8 = undefined;
-
-    const v4 = Addr{ .family = linux.AF.INET, .bytes = .{ 93, 184, 216, 34 } ++ .{0} ** 12, .port = 80 };
-    try std.testing.expectEqualStrings("93.184.216.34:80", formatAddr(v4, &buf));
-
-    const v6 = Addr{ .family = linux.AF.INET6, .bytes = .{0} ** 15 ++ .{1}, .port = 53 };
-    try std.testing.expect(std.mem.indexOf(u8, formatAddr(v6, &buf), "53") != null);
-
-    const unix_named = Addr{ .family = linux.AF.UNIX, .unix_path = "/run/foo.sock" };
-    try std.testing.expectEqualStrings("unix:/run/foo.sock", formatAddr(unix_named, &buf));
-
-    const unix_abstract = Addr{ .family = linux.AF.UNIX, .unix_path = null };
-    try std.testing.expectEqualStrings("unix:<abstract>", formatAddr(unix_abstract, &buf));
-
-    const other = Addr{ .family = 99 };
-    try std.testing.expectEqualStrings("family:99", formatAddr(other, &buf));
-}
-
-test "a bare connect watch resolves the destination for display, and an addr rule judges it" {
-    const gpa = std.testing.allocator;
-    const src = oneEntry(
-        \\{"syscall":"connect","filter":"allow","reason":"only the local resolver",
-        \\ "rules":[{"args":[{"arg":1,"kind":"addr","op":"in_subnet","value":"127.0.0.0/8"}]}]}
-    );
-    var parsed = try parsePolicy(gpa, src, null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    const prog = try compile(gpa, parsed.value, &faults);
-    defer prog.deinit();
-
-    const connect = prog.find(@intFromEnum(linux.SYS.connect)).?;
-    // A bare-display slot came from addr_args, same as a bare openat gets one
-    // from path_args, so a halt on this call still says where it was going.
-    try std.testing.expectEqual(@as(?u3, 1), connect.shows);
-
-    var to_local = CallView{ .args = @splat(0) };
-    to_local.addrs[1] = .{ .family = linux.AF.INET, .bytes = .{ 127, 0, 0, 53 } ++ .{0} ** 12 };
-    to_local.wanted[1] = true;
-    to_local.paths[1] = "127.0.0.53:53";
-    try std.testing.expectEqual(Verdict.cont, decide(connect.*, to_local));
-
-    var to_remote = CallView{ .args = @splat(0) };
-    to_remote.addrs[1] = .{ .family = linux.AF.INET, .bytes = .{ 93, 184, 216, 34 } ++ .{0} ** 12, .port = 80 };
-    to_remote.wanted[1] = true;
-    to_remote.paths[1] = "93.184.216.34:80";
-    try std.testing.expectEqual(Verdict.halt, decide(connect.*, to_remote));
-
-    // Unreadable is neither match nor miss, same tri-state as a path.
-    var unreadable = CallView{ .args = @splat(0) };
-    unreadable.wanted[1] = true;
-    try std.testing.expectEqual(Verdict.halt, decide(connect.*, unreadable));
-}
-
-test "an addr rule matches a Unix socket by path, not by subnet" {
-    const gpa = std.testing.allocator;
-    const src = oneEntry(
-        \\{"syscall":"connect","filter":"allow","reason":"nscd only",
-        \\ "rules":[{"args":[{"arg":1,"kind":"addr","op":"under","value":"/run/nscd"}]}]}
-    );
-    var parsed = try parsePolicy(gpa, src, null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    const prog = try compile(gpa, parsed.value, &faults);
-    defer prog.deinit();
-    const connect = prog.find(@intFromEnum(linux.SYS.connect)).?;
-
-    var to_nscd = CallView{ .args = @splat(0) };
-    to_nscd.addrs[1] = .{ .family = linux.AF.UNIX, .unix_path = "/run/nscd/socket" };
-    to_nscd.wanted[1] = true;
-    try std.testing.expectEqual(Verdict.cont, decide(connect.*, to_nscd));
-
-    // Read fine, just not a Unix socket: a miss, not a crash and not unknown.
-    var to_inet = CallView{ .args = @splat(0) };
-    to_inet.addrs[1] = .{ .family = linux.AF.INET, .bytes = .{ 1, 1, 1, 1 } ++ .{0} ** 12 };
-    to_inet.wanted[1] = true;
-    try std.testing.expectEqual(Verdict.halt, decide(connect.*, to_inet));
-}
-
-test "addr rejects a flags op, and a bad subnet string is a fault at the predicate" {
-    try expectFault(
-        oneEntry("{\"syscall\":\"connect\",\"rules\":[{\"args\":[{\"arg\":1,\"kind\":\"addr\",\"op\":\"has_all\",\"value\":[\"x\"]}]}]}"),
-        "does not apply",
-    );
-    try expectFault(
-        oneEntry("{\"syscall\":\"connect\",\"rules\":[{\"args\":[{\"arg\":1,\"kind\":\"addr\",\"op\":\"in_subnet\",\"value\":\"not-an-ip\"}]}]}"),
-        "not an IPv4 or IPv6",
-    );
-}
-
-test "normalizePath" {
-    var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("/a/b", normalizePath(&buf, "/a//b/"));
-    try std.testing.expectEqualStrings("/a", normalizePath(&buf, "/a/b/.."));
-    try std.testing.expectEqualStrings("/", normalizePath(&buf, "/.."));
-    try std.testing.expectEqualStrings("/etc", normalizePath(&buf, "/a/../../etc"));
-    try std.testing.expectEqualStrings("../x", normalizePath(&buf, "../x"));
-}
-
-test "scalar and flag predicates" {
-    const wronly_append: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY, .APPEND = true }));
-    const rdonly: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .RDONLY }));
-
-    const wr = flagByName("O_WRONLY").?;
-    const ap = flagByName("O_APPEND").?;
-    const tr = flagByName("O_TRUNC").?;
-
-    try std.testing.expect(flagsHold(.has_all, wronly_append, &.{ wr, ap }));
-    try std.testing.expect(!flagsHold(.has_all, wronly_append, &.{ wr, tr }));
-    try std.testing.expect(flagsHold(.has_any, wronly_append, &.{ tr, ap }));
-    try std.testing.expect(flagsHold(.has_none, wronly_append, &.{tr}));
-    // O_RDONLY is zero, so this only works because flags carry a mask.
-    try std.testing.expect(flagsHold(.has_all, rdonly, &.{flagByName("O_RDONLY").?}));
-    try std.testing.expect(!flagsHold(.has_all, wronly_append, &.{flagByName("O_RDONLY").?}));
-
-    try std.testing.expect(scalarHolds(.eq, 2, .{ .int = 2 }));
-    try std.testing.expect(scalarHolds(.in, 3, .{ .ints = &.{ 1, 3, 5 } }));
-    try std.testing.expect(!scalarHolds(.in, 4, .{ .ints = &.{ 1, 3, 5 } }));
-    // AT_FDCWD survives the round trip as an unsigned slot.
-    try std.testing.expect(scalarHolds(.eq, @bitCast(@as(i64, -100)), .{ .int = @bitCast(@as(i64, -100)) }));
-}
-
-test "verdicts, including calls that could not be decided" {
-    const gpa = std.testing.allocator;
-    var parsed = try parsePolicy(gpa, example_policy, null);
-    defer parsed.deinit();
-    var faults: Faults = .{};
-    const prog = try compile(gpa, parsed.value, &faults);
-    defer prog.deinit();
-
-    const openat = prog.find(@intFromEnum(linux.SYS.openat)).?;
-    const wronly: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY }));
-    const rdonly: u64 = @as(u32, @bitCast(linux.O{ .ACCMODE = .RDONLY }));
-
-    // filter: allow -> a matching call continues, anything else halts.
-    try std.testing.expectEqual(Verdict.cont, decide(openat.*, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/var/log/syslog")));
-    try std.testing.expectEqual(Verdict.halt, decide(openat.*, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/etc/shadow")));
-    try std.testing.expectEqual(Verdict.halt, decide(openat.*, viewOf(.{ 0, 0, rdonly, 0, 0, 0 }, "/var/log/syslog")));
-
-    // An unreadable path halts under either filter. Treating it as "did not
-    // match" would let a deny entry continue a call nobody ever judged.
-    try std.testing.expectEqual(Verdict.halt, decide(openat.*, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, null)));
-
-    var denying = openat.*;
-    denying.filter = .deny;
-    try std.testing.expectEqual(Verdict.halt, decide(denying, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/var/log/syslog")));
-    try std.testing.expectEqual(Verdict.cont, decide(denying, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, "/etc/shadow")));
-    try std.testing.expectEqual(Verdict.halt, decide(denying, viewOf(.{ 0, 0, wronly, 0, 0, 0 }, null)));
-
-    // No rules: every occurrence halts.
-    try std.testing.expectEqual(Verdict.halt, decide(prog.find(@intFromEnum(linux.SYS.connect)).?.*, viewOf(@splat(0), null)));
-
-    try expectFault(oneEntry("{\"syscall\":\"connect\",\"filter\":\"deny\"}"), "never halts");
-}
-
-test "the id the wire names a call by is one a JSON client can hold" {
-    // The kernel seeds a listener's notification counter with get_random_u64,
-    // so a real id looks like this. It is not representable as a double, and
-    // JSON numbers in a browser are doubles: the id came back from /decision
-    // rounded, matched no frozen call, and every verdict 404'd.
-    const kernel_id: u64 = 939990451395828796;
-    try std.testing.expect(@as(u64, @intFromFloat(@as(f64, @floatFromInt(kernel_id)))) != kernel_id);
-
-    var d = Daemon{ .io = undefined, .gpa = std.testing.allocator, .store = undefined };
-    var req = std.mem.zeroes(SECCOMP.notif);
-    req.id = kernel_id;
-    req.pid = 4242;
-    const watch = Watch{
-        .nr = 0,
-        .syscall = "openat",
-        .filter = .allow,
-        .reason = null,
-        .clauses = &.{},
-        .shows = null,
-    };
-
-    // The wire id is the daemon's own counter, and it survives the round trip
-    // through a double intact.
-    const call_id: u64 = 3;
-    try std.testing.expect(d.claim(1, call_id, req, watch, viewOf(@splat(0), null)));
-    try std.testing.expectEqual(call_id, d.halts[0].notif_id);
-    try std.testing.expectEqual(kernel_id, d.halts[0].kernel_id);
-    try std.testing.expectEqual(call_id, @as(u64, @intFromFloat(@as(f64, @floatFromInt(call_id)))));
-
-    // A call is addressed by what the wire was told, never by what the kernel
-    // calls it — the two must not be interchangeable.
-    try std.testing.expect(!d.decideHalt(1, kernel_id, true, null));
-    try std.testing.expect(!d.decideHalt(2, call_id, true, null));
-    try std.testing.expect(d.decideHalt(1, call_id, true, null));
-    try std.testing.expectEqual(kernel_id, d.halts[0].kernel_id);
-}
