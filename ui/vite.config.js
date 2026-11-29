@@ -8,7 +8,7 @@ const DAEMON = 'http://127.0.0.1:7878'
 // Only /api/policies sits under a prefix. The halt path — the stream, the
 // pending poll, and the two operator actions — is at the root, so each route
 // is proxied by name rather than by one prefix.
-const routes = ['/api', '/events', '/pending', '/decision', '/analyze', '/health']
+const routes = ['/api', '/events', '/pending', '/sessions', '/decision', '/analyze', '/health']
 
 export default defineConfig(({ command }) => ({
   plugins: [svelte(), ...(command === 'build' ? [viteSingleFile()] : [])],

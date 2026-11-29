@@ -25,12 +25,13 @@ let backoff = BACKOFF_MIN;
 function blankSession(id) {
   return {
     id,
-    // argv and root_pid arrive with the attachment HELLO frame. That is not
-    // implemented, and no event on the stream carries them, so they stay empty
-    // and sessionLabel() falls back to the session number.
     root_pid: null,
+    policy: null,
+    cwd: null,
     argv: [],
     startedTs: null,
+    endedTs: null,
+    exit: null,
     halts: []
   };
 }
@@ -38,17 +39,44 @@ function blankSession(id) {
 /**
  * The protocol has no session_started event: a session exists because an event
  * named it. Every frame carries `session`, so the first one to mention an id
- * opens the tab. A frozen process must never be unreachable for want of an
- * opening frame that is never sent.
+ * opens the tab; metadata (argv, root_pid, policy) is fetched from /sessions.
  */
-function ensureSession(id) {
+function ensureSession(id, fetchMeta = false) {
   let s = store.sessions.find((x) => x.id === id);
   if (!s) {
     s = blankSession(id);
     store.sessions.push(s);
     if (store.activeId === null) store.activeId = id;
+    if (fetchMeta) syncSessions();
   }
   return s;
+}
+
+let syncingSessions = false;
+
+export async function syncSessions() {
+  if (syncingSessions) return;
+  syncingSessions = true;
+  try {
+    const res = await fetch('/sessions');
+    if (!res.ok) return;
+    const payload = await res.json();
+    const list = Array.isArray(payload?.sessions) ? payload.sessions : [];
+    for (const info of list) {
+      const s = ensureSession(info.session, false);
+      s.root_pid = info.root_pid ?? s.root_pid;
+      s.policy = info.policy ?? s.policy;
+      s.cwd = info.cwd ?? s.cwd;
+      s.argv = Array.isArray(info.argv) ? info.argv : s.argv;
+      s.startedTs = info.started_ms ?? s.startedTs;
+      s.endedTs = info.ended_ms ?? null;
+      s.exit = info.exit ?? null;
+    }
+  } catch {
+    // Session list is enrichment; live halts still arrive on the stream.
+  } finally {
+    syncingSessions = false;
+  }
 }
 
 export function selectSession(id) {
@@ -77,7 +105,7 @@ export function ingest(ev) {
   // needs, or needed, a human. Passing calls belong in the session log.
   if (ev.verdict === 'cont') return;
 
-  const s = ensureSession(ev.session);
+  const s = ensureSession(ev.session, true);
 
   switch (ev.verdict) {
     case 'halt':
@@ -143,6 +171,7 @@ export function connect(url = '/events') {
     store.error = null;
     backoff = BACKOFF_MIN;
     reconcile();
+    syncSessions();
   };
 
   // Frames are plain `data:` lines with no event name, so onmessage is the

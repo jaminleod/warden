@@ -275,7 +275,9 @@
           <section class="meta-head">
             <p class="cmd">{sessionLabel(session)}</p>
             <ul class="facts">
+              {#if session.policy}<li>policy <b>{session.policy}</b></li>{/if}
               {#if session.root_pid}<li>root pid <b>{session.root_pid}</b></li>{/if}
+              {#if session.exit !== null && session.exit !== undefined}<li>exit <b>{session.exit}</b></li>{/if}
               <li><b>{halts.length}</b> halt{halts.length === 1 ? '' : 's'}</li>
               <li><b>{pendingCount(halts)}</b> frozen</li>
             </ul>

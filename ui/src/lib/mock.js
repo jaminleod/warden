@@ -55,7 +55,7 @@ export function startMock(ingest, { degraded = false } = {}) {
   // path argument for the daemon to resolve.
   at(3500, () => ingest({
     session: S1, notif_id: 90422, time_ms: now(), pid: 4830, nr: 42,
-    syscall: 'connect', verdict: 'halt', path: null,
+    syscall: 'connect', verdict: 'halt', path: null, path_unread: false,
     reason: 'outbound network is not expected', ai_reason: null, human_reason: null
   }));
 

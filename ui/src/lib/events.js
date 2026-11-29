@@ -33,9 +33,10 @@ export function haltFrom(ev, gen = 0) {
     pid: ev.pid ?? null,
     nr: ev.nr ?? null,
     syscall: ev.syscall ?? '?',
-    // null is meaningful: the daemon could not read the argument out of the
-    // target, which is itself why the call halted. It is not "no path".
+    // path_unread distinguishes "rule asked for a path and failed to read it"
+    // from "this syscall has no path argument".
     path: ev.path ?? null,
+    path_unread: Boolean(ev.path_unread),
     reason: ev.reason ?? null,
     ts: toMs(ev.time_ms),
 
@@ -129,9 +130,9 @@ export function describeHalt(h) {
   return h.path ? `${h.syscall} ${h.path}` : h.syscall;
 }
 
-/** True when the daemon could not read the path argument out of the target. */
+/** True when the daemon asked for a path/addr argument and could not read it. */
 export function pathUnreadable(h) {
-  return h.path === null || h.path === undefined;
+  return Boolean(h?.path_unread);
 }
 
 /**

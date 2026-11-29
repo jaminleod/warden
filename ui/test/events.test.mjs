@@ -167,10 +167,13 @@ test('describeHalt shows the name and path, never the syscall number', () => {
   assert.ok(!describeHalt(h).includes('34'), 'nr is ABI-specific and must not be shown');
 });
 
-test('a null path is a distinct state, not an empty one', () => {
-  const h = haltFrom(halt({ path: null, syscall: 'connect' }));
-  assert.equal(describeHalt(h), 'connect');
-  assert.equal(pathUnreadable(h), true);
+test('path_unread distinguishes unreadable pointers from pathless syscalls', () => {
+  const pathless = haltFrom(halt({ path: null, path_unread: false, syscall: 'socket' }));
+  assert.equal(describeHalt(pathless), 'socket');
+  assert.equal(pathUnreadable(pathless), false);
+
+  const unread = haltFrom(halt({ path: null, path_unread: true, syscall: 'openat' }));
+  assert.equal(pathUnreadable(unread), true);
   assert.equal(pathUnreadable(haltFrom(halt())), false);
 });
 
