@@ -1401,7 +1401,7 @@ const Daemon = struct {
 
     /// Record a run. The oldest ended session is evicted when the table is
     /// full: a live one is never dropped, since something still refers to it.
-    fn openSession(d: *Daemon, id: u64, policy: []const u8, hello: Hello, argv_json: []const u8) void {
+    fn openSession(d: *Daemon, id: u64, root_pid: u32, policy: []const u8, hello: Hello, argv_json: []const u8) void {
         d.session_lock.lock();
         defer d.session_lock.unlock();
 
@@ -1420,7 +1420,7 @@ const Daemon = struct {
         };
         const x = slot orelse return;
 
-        x.* = .{ .live = true, .id = id, .root_pid = hello.pid, .started_ms = nowMs(d.io) };
+        x.* = .{ .live = true, .id = id, .root_pid = root_pid, .started_ms = nowMs(d.io) };
         x.policy_len = @min(policy.len, max_policy_name);
         @memcpy(x.policy_buf[0..x.policy_len], policy[0..x.policy_len]);
         x.cwd_len = @min(hello.cwd.len, max_cwd);
@@ -1621,11 +1621,6 @@ const Store = struct {
         if (p.faults) |f| s.gpa.destroy(f);
         if (p.text.len != 0) s.gpa.free(p.text);
         p.* = .{};
-    }
-
-    fn fileName(s: *const Store, buf: []u8, name: []const u8) ?[]const u8 {
-        const d = s.dir() orelse return null;
-        return std.fmt.bufPrint(buf, "{s}/{s}.json", .{ d, name }) catch null;
     }
 
     fn writeText(s: *Store, name: []const u8, text: []const u8) bool {
@@ -2272,9 +2267,8 @@ fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
         const snap = d.snapshot(parsed.value.session, parsed.value.notif_id) orelse
             return replyJson(res, .not_found, "{\"requested\":false}");
 
-        // The outbound request is not wired yet. Advice still arrives the way
-        // protocol says it does, as an event on the stream carrying ai_reason,
-        // and it says the one true thing available: nothing was asked.
+        // Outbound AI request is not wired yet; return an advice event noting
+        // that nothing was sent so the call stays frozen for human decision.
         var e = snap.event("advice");
         e.ai_reason = "no AI endpoint configured (WARDEN_AI_ENDPOINT); nothing was sent";
         var ebuf: [max_event]u8 = undefined;
@@ -2479,11 +2473,11 @@ fn absolutize(pid: u32, dir: ?u3, args: [6]u64, rel: []const u8, dest: []u8) ?[]
 fn resolveView(nfd: i32, req: SECCOMP.notif, w: Watch, scratch: []u8) CallView {
     var view = CallView{ .args = argsOf(req.data) };
 
-    var wanted = [_]bool{false} ** 6;
+    var wanted: [6]bool = @splat(false);
     // Which of the wanted slots are a sockaddr rather than a C-string path.
     // Parallel to `wanted` instead of folded into it: a slot is either kind,
     // never both, but the two need different readers below.
-    var is_addr = [_]bool{false} ** 6;
+    var is_addr: [6]bool = @splat(false);
     var any = false;
     for (w.clauses) |cl| for (cl.checks) |c| {
         if (c.kind == .path or c.kind == .addr) {
@@ -3230,13 +3224,10 @@ fn attach(d: *Daemon, conn: i32) void {
         return;
     }
 
-    d.openSession(session, hello.policy, hello, aw.buffered());
-
     const child: isize = @bitCast(linux.fork());
     if (child < 0) {
         _ = linux.close(sv[0]);
         _ = linux.close(sv[1]);
-        d.closeSession(session, null);
         _ = writeFrame(conn, "{\"error\":\"fork failed\"}");
         _ = linux.close(conn);
         return;
@@ -3301,6 +3292,8 @@ fn attach(d: *Daemon, conn: i32) void {
         }) catch "[warden] cannot exec\n");
         std.process.exit(127);
     }
+
+    d.openSession(session, @intCast(child), hello.policy, hello, aw.buffered());
 
     _ = linux.close(sv[1]);
     const nfd = recvFd(sv[0]);
@@ -3377,6 +3370,7 @@ fn newDaemon(init: std.process.Init) Daemon {
             } else |e| std.debug.print("[store] {s}: {s}; policies will not persist\n", .{ dir, @errorName(e) });
         }
     } else std.debug.print("[store] no HOME; policies will not persist\n", .{});
+
     return d;
 }
 
@@ -3999,8 +3993,10 @@ test "unresolved syscalls suggest the nearest real name" {
     try std.testing.expectEqualStrings("connect", nearestSyscall("conect").?);
     try std.testing.expectEqualStrings("ptrace", nearestSyscall("ptraec").?);
     // Nothing plausibly the same call. Silence beats naming an unrelated one:
-    // fork's real replacement is clone, which no string metric will find.
-    try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("fork"));
+    // fork's real replacement on arm64 is clone, which no string metric will find.
+    if (builtin.cpu.arch == .aarch64) {
+        try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("fork"));
+    }
     try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("frobnicate"));
     try std.testing.expectEqual(@as(?[]const u8, null), nearestSyscall("xy"));
 
