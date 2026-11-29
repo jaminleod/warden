@@ -3499,7 +3499,7 @@ fn attach(d: *Daemon, conn: i32) void {
         const why: []const u8 = switch (errno) {
             .PERM => "denied: the policy refused this exec",
             .ACCES => "not executable: chmod +x it, or run its interpreter",
-            .NOENT => "no such file: execve does not search PATH, and a bare name is relative to the cwd",
+            .NOENT => "no such file: not found on PATH or relative to cwd",
             .NOEXEC => "not an executable format, and it has no #! line",
             else => |e| @tagName(e),
         };
@@ -3611,15 +3611,45 @@ fn startDaemon(init: std.process.Init) !void {
     try htz.serve(*Daemon, init.io, addr, &daemon, httpHandler);
 }
 
+/// Resolves a bare command name against `path_env` (like a shell's PATH lookup),
+/// returning the first executable regular file found. Commands containing `/`
+/// are returned unchanged.
+fn resolveCommand(cmd: []const u8, path_env: ?[]const u8, buf: []u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, cmd, '/') != null) return cmd;
+    const path = path_env orelse return cmd;
+    var it = std.mem.splitScalar(u8, path, ':');
+    while (it.next()) |dir| {
+        const base = if (dir.len == 0) "." else dir;
+        const cand = std.fmt.bufPrintZ(buf, "{s}/{s}", .{ base, cmd }) catch continue;
+        if (failed(linux.access(cand.ptr, linux.X_OK))) continue;
+        var stx: linux.Statx = undefined;
+        if (failed(linux.statx(linux.AT.FDCWD, cand.ptr, 0, .{ .TYPE = true }, &stx))) continue;
+        if (stx.mode & linux.S.IFMT == linux.S.IFREG) return cand;
+    }
+    return cmd;
+}
+
+test resolveCommand {
+    // Leaves slash paths untouched and finds executable regular files on PATH.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("./postinstall.sh", resolveCommand("./postinstall.sh", "/bin", &buf));
+    const sh = resolveCommand("sh", "/nonexistent:/bin:/usr/bin", &buf);
+    try std.testing.expect(sh[0] == '/' and std.mem.endsWith(u8, sh, "/sh"));
+    try std.testing.expectEqualStrings("no_such_warden_bin", resolveCommand("no_such_warden_bin", "/bin", &buf));
+}
+
 /// Connects to the daemon's Unix control socket, sends `HELLO` (policy, cwd,
 /// argv, env) and stdio descriptors, and blocks until the target exits.
 fn runTarget(init: std.process.Init, args: *std.process.Args.Iterator) !void {
     const policy = args.next() orelse usage();
 
-    var argv: std.ArrayList([:0]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(init.gpa);
     while (args.next()) |a| try argv.append(init.gpa, a);
     if (argv.items.len == 0) usage();
+
+    var cmd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    argv.items[0] = resolveCommand(argv.items[0], init.minimal.environ.getPosix("PATH"), &cmd_buf);
 
     var pbuf: [max_cwd]u8 = undefined;
     const sock = controlPath(init.minimal.environ, &pbuf);
