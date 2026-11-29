@@ -19,9 +19,7 @@
         { "args": [{ "arg": 1, "kind": "path", "op": "under", "value": "/etc/hosts" }] },
         { "args": [{ "arg": 1, "kind": "path", "op": "under", "value": "/etc/host.conf" }] },
         { "args": [{ "arg": 1, "kind": "path", "op": "under", "value": "/etc/gai.conf" }] },
-        { "args": [{ "arg": 1, "kind": "path", "op": "under", "value": "/etc/passwd" }] },
-        { "args": [{ "arg": 1, "kind": "path", "op": "under", "value": "/etc/gnutls" }] },
-        { "args": [{ "arg": 1, "kind": "path", "op": "under", "value": "/etc/localtime" }] }
+        { "args": [{ "arg": 1, "kind": "path", "op": "under", "value": "/etc/passwd" }] }
       ]
     },
     {
@@ -38,11 +36,9 @@
     {
       "syscall": "execve",
       "filter": "allow",
-      "reason": "watch what this script chooses to run; sleep, head and date are its own boring plumbing, not the story",
+      "reason": "watch what this script chooses to run; sleep is its own harmless delay, not the story",
       "rules": [
-        { "args": [{ "arg": 0, "kind": "path", "op": "under", "value": "/usr/bin/sleep" }] },
-        { "args": [{ "arg": 0, "kind": "path", "op": "under", "value": "/usr/bin/head" }] },
-        { "args": [{ "arg": 0, "kind": "path", "op": "under", "value": "/usr/bin/date" }] }
+        { "args": [{ "arg": 0, "kind": "path", "op": "under", "value": "/usr/bin/sleep" }] }
       ]
     }
   ]
