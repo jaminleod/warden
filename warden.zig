@@ -1,6 +1,6 @@
-//! Warden seccomp user-notification probe
+//! Warden: syscall-level process supervisor using seccomp user notifications.
 //!
-//! Requires seccomp user-notif with the CONTINUE flag (kernel >= 5.5)
+//! Requires Linux >= 5.5 for SECCOMP_USER_NOTIF_FLAG_CONTINUE.
 //!
 //! Author: Benjamin MacLeod
 
@@ -13,8 +13,7 @@ const BPF = linux.BPF;
 
 const frontend_html = @embedFile("ui/dist/index.html");
 
-/// Where the daemon serves the UI and the API. One place, because the launcher
-/// tells the operator where to go and answering there is what unfreezes a run.
+/// Local HTTP server address shared by the daemon UI/API and `warden run` status messages.
 const ui_port = 7878;
 const ui_url = "http://127.0.0.1:7878";
 
@@ -25,9 +24,8 @@ fn failed(rc: usize) bool {
 const sock_filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
 const sock_fprog = extern struct { len: u16, filter: [*]const sock_filter };
 
-// Sizing for a one-fd SCM_RIGHTS payload. The header layout is std's
-// (linux.cmsghdr) but the CMSG_* macros around it are not in std, so the
-// alignment arithmetic is ours: CMSG_ALIGN rounds up to a usize.
+/// Control-message layout for sending a single file descriptor over SCM_RIGHTS.
+/// `std.os.linux` provides `cmsghdr` but not the CMSG_LEN/CMSG_SPACE macros.
 const cmsg = struct {
     const fd_len = @sizeOf(i32);
     const data_off = std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), @alignOf(usize));
@@ -45,10 +43,9 @@ test cmsg {
 
 const AT_FDCWD: usize = @bitCast(@as(isize, linux.AT.FDCWD));
 
-// The ABI tag the kernel reports in seccomp_data.arch. std.os.linux.AUDIT.ARCH
-// is unusable in 0.16.0 (its FRV member names an elf.EM that does not exist, so
-// touching the enum at all is a compile error) so derive it the way the kernel
-// does: ELF machine id, plus the 64-bit and endian bits.
+/// Target `AUDIT_ARCH_*` tag checked against `seccomp_data.arch`.
+/// Derived from `std.elf.EM` directly because `std.os.linux.AUDIT.ARCH` fails
+/// to compile in Zig 0.16 (its FRV variant references a missing `std.elf.EM`).
 const AUDIT_ARCH: u32 = blk: {
     const bit64: u32 = 0x8000_0000;
     const le: u32 = 0x4000_0000;
@@ -72,15 +69,11 @@ test AUDIT_ARCH {
 // ---------------------------------------------------------------------------
 // Name tables
 //
-// A policy names syscalls and flags as text. Resolving those names out of the
-// stdlib rather than a table typed by hand keeps them correct per target:
-// mkdirat is 34 on arm64 and 258 on x86_64, and the O_* bits sit in different
-// positions on each. A hand-written table is a table that is wrong on the
-// other machine.
+// Syscall numbers and O_* flag bits are derived at comptime from `std.os.linux`
+// so policies stay portable across target architectures (e.g. aarch64 vs x86_64).
 
-/// Syscall name to number for this ABI. Null if the target has no such call:
-/// arm64 has openat but no open, clone but no fork, so a policy written against
-/// x86_64 names will not resolve here. Callers report that, they do not guess.
+/// Resolves a syscall name to its number for the compiled target ABI, or null
+/// if the target kernel lacks that syscall (such as `open` or `fork` on arm64).
 fn syscallNumber(name: []const u8) ?u32 {
     const sys = std.meta.stringToEnum(linux.SYS, name) orelse return null;
     return @intCast(@intFromEnum(sys));
@@ -130,11 +123,9 @@ fn editDistance(a: []const u8, b: []const u8, limit: usize) usize {
     return prev[b.len];
 }
 
-/// The nearest name this target actually has, for a syscall that did not
-/// resolve. A suggestion is only worth making when it is plausibly the same
-/// call: a family member (open -> openat, recv -> recvfrom) or a single slip
-/// (conect -> connect). Anything looser suggests an unrelated syscall, and
-/// pointing someone at the wrong call to watch is worse than saying nothing.
+/// Suggests the closest valid syscall name on this target for an unresolved
+/// entry, restricted to prefix matches (open -> openat) or single-character
+/// edits (conect -> connect) to avoid misleading suggestions.
 fn nearestSyscall(name: []const u8) ?[]const u8 {
     if (name.len < 3) return null;
 
@@ -164,17 +155,12 @@ test nearestSyscall {
     try std.testing.expectEqualStrings("mkdirat", nearestSyscall("mkdir").?);
 }
 
-/// A named flag. `mask` is the field it occupies, `value` what that field must
-/// equal. Single-bit flags have mask == value; a multi-bit field like O_ACCMODE
-/// carries the whole field, which is what makes O_RDONLY (zero) testable at all
-/// rather than silently unsatisfiable under a plain bit test.
-/// Which argument carries a path, per syscall, for display only.
+/// Named flag bitfield (`arg & mask == value`). Single-bit flags have
+/// `mask == value`; multi-bit fields like `O_ACCMODE` use the full field mask
+/// so `O_RDONLY` (value 0) can still be tested accurately.
 ///
-/// A bare watchlist entry has no predicates, so nothing asks for a path and
-/// the most useful fact about the halt — what it was about to run, or open —
-/// would be missing from the event. This is not policy: it never decides
-/// anything, and a slot that cannot be read here is not the unreadable
-/// argument that halts a call.
+/// Display-only lookup of which register slot carries the path argument for
+/// bare watchlist entries that have no path predicates. Never affects verdicts.
 const path_args = std.StaticStringMap(u3).initComptime(.{
     .{ "execve", 0 },       .{ "execveat", 1 },
     .{ "open", 0 },         .{ "openat", 1 },
@@ -205,14 +191,8 @@ const path_args = std.StaticStringMap(u3).initComptime(.{
     .{ "name_to_handle_at", 1 },
 });
 
-/// The argument holding the directory a relative path resolves against. Only
-/// the *at family has one; everywhere else a relative path resolves against the
-/// process's working directory.
-///
-/// This is a table rather than "the argument before the path" because two
-/// entries would break that rule: symlink's path argument is at index 1 and
-/// index 0 is the link target, and inotify_add_watch's index 0 is the inotify
-/// descriptor. Both resolve against the cwd.
+/// Register slot holding the directory fd against which relative paths resolve
+/// for `*at` syscalls (explicit table because e.g. `symlink` arg0 is target).
 const dir_args = std.StaticStringMap(u3).initComptime(.{
     .{ "execveat", 0 },   .{ "openat", 0 },
     .{ "openat2", 0 },    .{ "newfstatat", 0 },
@@ -226,10 +206,8 @@ const dir_args = std.StaticStringMap(u3).initComptime(.{
     .{ "name_to_handle_at", 0 },
 });
 
-/// Which argument holds a `struct sockaddr *` — the socket-address analogue of
-/// `path_args`. A bare `connect` watch resolves and shows the destination the
-/// same way a bare `openat` watch shows a path, so "unread" review beats a
-/// silent "path": null.
+/// Display-only lookup of which register slot holds a `struct sockaddr *`
+/// for bare `connect`/`bind` entries with no `addr` predicates.
 const addr_args = std.StaticStringMap(u3).initComptime(.{
     .{ "connect", 1 }, .{ "bind", 1 },
 });
@@ -466,14 +444,10 @@ test parsePolicy {
 // ---------------------------------------------------------------------------
 // Validation
 //
-// A parsed policy is still just text. Compiling it resolves every name against
-// this target and rejects anything that cannot mean what it says, so that a
-// watchlist entry either governs the call it names or refuses to load. The
-// failure this guards against is the quiet one: an entry that parses, installs,
-// and never matches.
+// Resolves names in a parsed `Policy` against the target ABI and rejects any
+// rule that cannot match or would silently fail to trigger.
 
-/// A predicate's operand, resolved. After compilation nothing looks up a name
-/// or reads a json.Value again.
+/// Resolved operand value after validation; runtime evaluation never reads JSON.
 const Operand = union(enum) {
     int: u64,
     ints: []const u64,
@@ -718,10 +692,8 @@ fn scalarOperand(v: std.json.Value, loc: Loc, f: *Faults) ?u64 {
     };
 }
 
-/// A policy name is the handle `warden run <name>` takes and the basename of
-/// the file it is stored under, so the charset is what can be both without
-/// ambiguity. Lower case only, because a store that is case-sensitive on one
-/// filesystem and not on another is a store with two policies sometimes.
+/// Policy names double as `~/.warden/policies/<name>.json` basenames, so
+/// restrict to lowercase `[a-z0-9-]` to avoid case-sensitivity surprises.
 const max_policy_name = 64;
 
 fn validateName(name: []const u8, faults: *Faults) void {
@@ -735,6 +707,8 @@ fn validateName(name: []const u8, faults: *Faults) void {
     };
 }
 
+/// Compiles a parsed `Policy` into a `Program`, recording every validation fault
+/// in `faults` so the UI can highlight all errors in one pass.
 fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
@@ -748,9 +722,6 @@ fn compile(gpa: std.mem.Allocator, policy: Policy, faults: *Faults) !Program {
         "required, and must not be empty; it is what the AI is told the program is for",
         .{},
     );
-    // A watchlist with no entries installs a filter that notifies on nothing,
-    // which is a supervisor that supervises nothing. Refuse it rather than run
-    // a session that can never surface a call.
     if (policy.watchlist.len == 0) faults.add(
         .{ .field = "watchlist" },
         "required, and must not be empty",
@@ -1022,10 +993,8 @@ test compile {
 // paths are read from the target's memory by the caller, because cBPF cannot
 // follow a pointer and the filter has no way to.
 
-/// A predicate can fail to be answerable: a path argument the daemon could not
-/// read is neither a match nor a miss. Keeping that distinct from `no` is what
-/// stops an unreadable path from being silently treated as "did not match",
-/// which under filter: deny would mean continue.
+/// Tri-state match result. Keeping `.unknown` distinct from `.no` ensures an
+/// unreadable pointer argument halts even under `filter: deny`.
 const Match = enum { yes, no, unknown };
 
 const Verdict = enum { cont, halt };
@@ -1298,6 +1267,7 @@ fn verdictFor(w: Watch, m: Match) Verdict {
     };
 }
 
+/// Evaluates a watched syscall (`w`) against a resolved `CallView`.
 fn decide(w: Watch, view: CallView) Verdict {
     return verdictFor(w, entryMatches(w, view));
 }
@@ -1335,9 +1305,8 @@ test decide {
 const max_event = 1024;
 const feed_capacity = 512;
 
-/// std.Thread.Mutex is gone in 0.16 and std.Io.Mutex wants an Io, which the
-/// supervisor thread deliberately does not carry. Every critical section here
-/// is a bounded memcpy with no syscall in it, so spinning is honest.
+/// Spinlock used on bounded in-memory ring/table copies (`std.Thread.Mutex`
+/// was removed in Zig 0.16 and `std.Io.Mutex` requires an `Io` handle).
 const SpinLock = struct {
     held: std.atomic.Value(bool) = .init(false),
 
@@ -1403,13 +1372,9 @@ fn writeJsonString(w: *std.Io.Writer, text: []const u8) !void {
     try w.writeByte('"');
 }
 
-/// A frozen or continued call, as protocol's Event. `notif_id` names the call
-/// for the life of the halt, and it is the daemon's own per-session counter
-/// rather than the kernel's notification id. The kernel seeds that id with a
-/// random u64, and a JSON number above 2^53 does not survive a JavaScript
-/// client's parse: the id came back rounded, named no frozen call, and every
-/// decision missed. It is not a stream position either; the SSE id: line
-/// carries that separately.
+/// Wire event payload (`protocol`). `notif_id` is a small per-session counter
+/// rather than the kernel's random 64-bit cookie (which exceeds JS's 2^53
+/// safe-integer limit and gets rounded by `JSON.parse`).
 const EventInput = struct {
     session: u64,
     notif_id: u64,
@@ -1470,16 +1435,15 @@ const max_pending = 16;
 const max_path_slot = 512;
 const max_note = 256;
 
+/// A syscall halted in the kernel while waiting for an operator verdict.
 const Halt = struct {
     live: bool = false,
     decided: bool = false,
     allow: bool = false,
     session: u64 = 0,
-    /// What the wire calls this call. Small and per-session, so it survives a
-    /// JSON client that holds numbers as doubles.
+    /// Per-session wire ID safe for JS numbers.
     notif_id: u64 = 0,
-    /// What the kernel calls it. Never leaves this process: it is only ever an
-    /// argument to NOTIF_SEND and NOTIF_ID_VALID.
+    /// Internal kernel cookie passed only to NOTIF_SEND / NOTIF_ID_VALID.
     kernel_id: u64 = 0,
     pid: u32 = 0,
     nr: u32 = 0,
@@ -1746,7 +1710,7 @@ const Stored = struct {
     /// Null when the policy is stored but does not compile against this
     /// kernel, which is a policy that loads and cannot run.
     prog: ?Program = null,
-    /// Why not. Heap-allocated: Faults is 8KB and almost no policy needs one.
+    /// Heap-allocated (`Faults` is ~8KB and only present for invalid policies).
     faults: ?*Faults = null,
 
     fn name(p: *const Stored) []const u8 {
@@ -2517,10 +2481,8 @@ fn openTargetMem(pid: u32) ?i32 {
     return @intCast(@as(isize, @bitCast(rc)));
 }
 
-/// Where a relative path starts from, as the kernel will resolve it: the
-/// directory a dirfd names, or the process's working directory. Both are
-/// symlinks in /proc, readable for the same reason the target's memory is —
-/// the daemon is an ancestor of every process it governs.
+/// Reads a symlink under `/proc/<pid>/` to find the base directory for a
+/// relative path (either `fd/<n>` for `*at` calls or `cwd`).
 fn baseDir(pid: u32, dirfd: ?u64, buf: []u8) ?[]const u8 {
     var name: [64]u8 = undefined;
     const link = if (dirfd) |fd|
@@ -2537,13 +2499,9 @@ fn baseDir(pid: u32, dirfd: ?u64, buf: []u8) ?[]const u8 {
     return buf[0..n];
 }
 
-/// Read a NUL-terminated string at `addr`. Reads stop at a page boundary so a
-/// string near the end of a mapping does not fail because the next page is
-/// unmapped.
-/// Read exactly `buf.len` bytes, chunked at page boundaries the same way
-/// `readCStringAt` is: a fixed-size struct can still straddle an unmapped
-/// page if the target under-allocated it, so this earns out the same
-/// caution rather than trusting one large pread.
+/// Reads exactly `buf.len` bytes from `/proc/<pid>/mem`, split at page
+/// boundaries so a struct near an unmapped page edge does not fail a single
+/// cross-page `pread`.
 fn readExactAt(fd: i32, addr: u64, buf: []u8) bool {
     const page = std.heap.pageSize();
     var w: usize = 0;
@@ -2626,6 +2584,8 @@ test formatAddr {
     try std.testing.expectEqualStrings("family:99", formatAddr(.{ .family = 99 }, &buf));
 }
 
+/// Reads a NUL-terminated string from `/proc/<pid>/mem`, stopping at page
+/// boundaries so adjacent unmapped pages do not cause a spurious failure.
 fn readCStringAt(fd: i32, addr: u64, buf: []u8) ?[]const u8 {
     const page = std.heap.pageSize();
     var w: usize = 0;
@@ -3158,15 +3118,15 @@ fn supervise(
 // ---------------------------------------------------------------------------
 // Attachment
 //
-// warden run connects to the daemon, is handed the filter compiled from the
-// named policy, installs it, and gives back the notify fd. What crosses is one
-// length-prefixed JSON frame each way, then the fd itself over SCM_RIGHTS.
+// `warden run` sends HELLO + stdio (fds 0, 1, 2) over a Unix socket and waits.
+// The daemon forks the target itself so it stays the real ancestor of the
+// entire child tree — under Yama `ptrace_scope=1`, only an ancestor can read
+// `/proc/<pid>/mem` across subsequent forks (`PR_SET_PTRACER` does not survive
+// fork). The child installs the cBPF filter, sends the notify fd back over a
+// socketpair via SCM_RIGHTS, closes its copy, and calls `execve`.
 //
-// The launcher does not exec the target itself: something has to outlive the
-// exec holding the control socket, because that socket closing is how the
-// daemon learns the session is over (this kernel does not wake a seccomp
-// listener when its last user exits). So it forks, the child execs, and the
-// launcher waits and reports the exit status.
+// If the operator closes `warden run` early (e.g. Ctrl-C), the daemon kills
+// the target's process group so frozen calls are not left hanging forever.
 
 // The HELLO carries the caller's whole environment, so this is sized for a
 // large one rather than for a short greeting.
@@ -3276,21 +3236,18 @@ const Hello = struct {
 /// The daemon's last word before it closes the socket: how the target ended.
 const Farewell = struct { exit: i32 };
 
-/// Between installing the filter and exec'ing, the launcher must still call
-/// sendmsg (to hand the fd over) and close (so the target cannot inherit its
-/// own listener). Watching either freezes the launch on a notification nobody
-/// is reading yet, so it is refused at attach with the reason, rather than
-/// hanging the operator's command.
-/// Report from a forked child. std.debug.print takes a lock, and a child of a
-/// multithreaded process may have inherited that lock already held by a thread
-/// that does not exist here; a write is the only safe way to speak.
-/// wait4's "do not block". Not in std's linux bindings.
+/// `wait4` flag to return immediately if no child has exited (omitted in std).
 const WNOHANG = 1;
 
+/// Writes directly to stderr without taking `std.debug`'s mutex, which may be
+/// held by another thread across `fork()` in a multithreaded daemon.
 fn childSays(text: []const u8) void {
     _ = linux.write(2, text.ptr, text.len);
 }
 
+/// Returns the conflicting syscall name if a policy watches `sendmsg` or
+/// `close`. Between installing the filter and `execve`, the child calls both
+/// to hand back the notify fd, so watching them would deadlock launch.
 fn handoverConflict(prog: Program) ?[]const u8 {
     for ([_][]const u8{ "sendmsg", "close" }) |name| {
         const nr = syscallNumber(name) orelse continue;
@@ -3654,23 +3611,8 @@ fn startDaemon(init: std.process.Init) !void {
     try htz.serve(*Daemon, init.io, addr, &daemon, httpHandler);
 }
 
-/// warden run <policy> <cmd>... The filter comes from the daemon, is installed
-/// here, and is inherited forward across the exec below. It cannot be attached
-/// to a process that is already running, which is why this has to be the
-/// target's exec-time ancestor.
-// `warden run` does not launch anything. It hands the daemon what it needs to
-// launch on its behalf and then does nothing but wait, because the daemon must
-// be an ancestor of the target: under Yama's default ptrace_scope only an
-// ancestor may read /proc/<pid>/mem, and reading a path argument out of a
-// frozen process is how every path rule works.
-//
-// The obvious design — fork here, install the filter, exec — was the one that
-// failed. PR_SET_PTRACER can name the daemon as a permitted ptracer, but that
-// declaration belongs to the declaring process alone and is not inherited
-// across fork. The first thing a build script does is fork, and from that
-// point every path read is EACCES, every path is unreadable, and every call
-// halts for a human who has nothing to look at. `warden probe` never had the
-// problem, because there the daemon forks the tree.
+/// Connects to the daemon's Unix control socket, sends `HELLO` (policy, cwd,
+/// argv, env) and stdio descriptors, and blocks until the target exits.
 fn runTarget(init: std.process.Init, args: *std.process.Args.Iterator) !void {
     const policy = args.next() orelse usage();
 
