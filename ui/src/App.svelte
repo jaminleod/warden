@@ -408,8 +408,8 @@
 
               <p class="dock-line">
                 <span class="k">AI advice</span>
-                {#if focused.ai_reason}{focused.ai_reason}
-                {:else if focused.analyzing}<span class="dim">asking the model — the call stays frozen</span>
+                {#if focused.analyzing}<span class="dim">asking the model — the call stays frozen</span>
+                {:else if focused.ai_reason}{focused.ai_reason}
                 {:else}<span class="dim">not analyzed; nothing about this call left the machine</span>
                 {/if}
               </p>

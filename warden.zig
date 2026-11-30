@@ -1326,7 +1326,7 @@ const Feed = struct {
     published: u64 = 0,
 
     fn publish(f: *Feed, json: []const u8) void {
-        if (json.len > max_event) return;
+        if (json.len == 0 or json.len > max_event) return;
         f.mutex.lock();
         defer f.mutex.unlock();
         const i: usize = @intCast(f.published % feed_capacity);
@@ -1565,8 +1565,14 @@ test Session {
 
 const Daemon = struct {
     io: std.Io,
+    /// Separate scheduler for outbound AI HTTP/TLS calls so long-lived `htz`
+    /// SSE/keep-alive connections never starve `HostName.connect`'s async pool.
+    ai_io: ?std.Io = null,
     gpa: std.mem.Allocator,
     store: Store,
+    ai_endpoint: ?[]const u8 = null,
+    ai_model: ?[]const u8 = null,
+    ai_key: ?[]const u8 = null,
     feed: Feed = .{},
     sessions: std.atomic.Value(u64) = .init(0),
     halts_lock: SpinLock = .{},
@@ -1657,6 +1663,15 @@ const Daemon = struct {
             }
             return;
         }
+    }
+
+    fn sessionSnapshot(d: *Daemon, id: u64) ?Session {
+        d.session_lock.lock();
+        defer d.session_lock.unlock();
+        for (&d.session_table) |*x| {
+            if (x.live and x.id == id) return x.*;
+        }
+        return null;
     }
 
     /// The session still running under this policy, if any. A policy in use
@@ -2405,6 +2420,463 @@ fn policyApi(d: *Daemon, req: *htz.Request, res: *htz.Response, path: []const u8
     }
 }
 
+// ---------------------------------------------------------------------------
+// AI advisory client (/analyze)
+//
+// Sends frozen call context to any OpenAI-compatible chat-completions endpoint
+// over pure-Zig HTTP/TLS (`std.http.Client`) when the operator clicks Analyze.
+// Fails open to the human: any error emits an `advice` event so the halted call
+// stays frozen until resolved via /decision.
+
+const ai_system_prompt =
+    "You are Warden, a Linux syscall security advisor. A process is frozen on " ++
+    "a seccomp user-notify halt waiting for a human Allow/Deny verdict. Inspect " ++
+    "the policy description, rule reason, command, halted call, and prior call " ++
+    "history. Reply in 2-4 concise plain-text sentences explaining what the call " ++
+    "does, whether it fits the policy, any risk, and a clear Allow or Deny " ++
+    "recommendation.";
+
+fn envNonEmpty(environ: std.process.Environ, name: [:0]const u8) ?[]const u8 {
+    const val = std.mem.trim(u8, environ.getPosix(name) orelse return null, " \r\n\t");
+    return if (val.len == 0) null else val;
+}
+
+fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    var step: usize = 0;
+    while (end > 0 and step < 3 and (s[end] & 0xC0) == 0x80) : (step += 1) end -= 1;
+    if ((s[end] & 0xC0) == 0x80) return s[0..max_bytes];
+    return s[0..end];
+}
+
+fn copyTruncated(out: []u8, text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \r\n\t");
+    if (trimmed.len <= out.len) {
+        @memcpy(out[0..trimmed.len], trimmed);
+        return out[0..trimmed.len];
+    }
+    if (out.len < 4) {
+        const n = @min(trimmed.len, out.len);
+        @memcpy(out[0..n], trimmed[0..n]);
+        return out[0..n];
+    }
+    const head = truncateUtf8(trimmed, out.len - 3);
+    @memcpy(out[0..head.len], head);
+    @memcpy(out[head.len..][0..3], "...");
+    return out[0 .. head.len + 3];
+}
+
+fn publishAdvice(d: *Daemon, halt: *const Halt, raw: []const u8) void {
+    const trimmed = std.mem.trim(u8, raw, " \r\n\t");
+    const src = if (trimmed.len == 0) "empty AI response" else trimmed;
+
+    var abuf: [1204]u8 = undefined;
+    var limit: usize = @min(src.len, 1200);
+    while (true) {
+        const snippet: []const u8 = if (limit >= src.len)
+            src
+        else blk: {
+            const head = truncateUtf8(src, limit);
+            @memcpy(abuf[0..head.len], head);
+            @memcpy(abuf[head.len..][0..3], "...");
+            break :blk abuf[0 .. head.len + 3];
+        };
+        var e = halt.event("advice");
+        e.ai_reason = snippet;
+        var ebuf: [max_event]u8 = undefined;
+        if (formatEvent(d.io, &ebuf, e).len != 0) {
+            d.emitEvent(e);
+            return;
+        }
+        if (limit <= 64) {
+            e.ai_reason = "AI advice too large for event buffer";
+            d.emitEvent(e);
+            return;
+        }
+        limit -= 64;
+    }
+}
+
+test publishAdvice {
+    // Emits an advice event within max_event even when raw text exceeds the buffer.
+    var d = Daemon{ .io = std.testing.io, .gpa = std.testing.allocator, .store = undefined };
+    var big: [1500]u8 = undefined;
+    @memset(&big, 'x');
+    const h = Halt{
+        .live = true,
+        .session = 1,
+        .notif_id = 5,
+        .pid = 77,
+        .nr = 203,
+        .syscall = "connect",
+        .reason = "outbound",
+    };
+    publishAdvice(&d, &h, &big);
+    try std.testing.expectEqual(@as(u64, 1), d.feed.count());
+    var out: [max_event]u8 = undefined;
+    const ev = d.feed.get(0, &out).?;
+    try std.testing.expect(std.mem.indexOf(u8, ev, "\"verdict\":\"advice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ev, "...") != null);
+}
+
+fn formatAnalyzePrompt(w: *std.Io.Writer, halt: *const Halt, sess: ?*const Session) !void {
+    if (sess) |s| {
+        try w.print("policy: {s}\n", .{s.policy()});
+        if (s.describe().len != 0) try w.print("policy_describe: {s}\n", .{s.describe()});
+        if (s.cwd_len != 0) try w.print("cwd: {s}\n", .{s.cwd_buf[0..s.cwd_len]});
+        if (s.argv_len != 0) try w.print("argv: {s}\n", .{s.argv_buf[0..s.argv_len]});
+    }
+    try w.print("halted_call: {s} (nr={d}, pid={d}, notif_id={d})\n", .{
+        halt.syscall, halt.nr, halt.pid, halt.notif_id,
+    });
+    if (halt.path()) |p| {
+        try w.print("target: {s}\n", .{p});
+    } else if (halt.path_unread) {
+        try w.writeAll("target: <unreadable from target memory>\n");
+    }
+    if (halt.reason) |r| try w.print("rule_reason: {s}\n", .{r});
+    if (sess) |s| {
+        if (s.history().len != 0) {
+            try w.writeAll("recent_calls:\n");
+            try w.writeAll(s.history());
+        }
+    }
+}
+
+fn formatAnalyzeBody(
+    w: *std.Io.Writer,
+    model: []const u8,
+    halt: *const Halt,
+    sess: ?*const Session,
+) !void {
+    var pbuf: [8192]u8 = undefined;
+    var pw = std.Io.Writer.fixed(&pbuf);
+    formatAnalyzePrompt(&pw, halt, sess) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+
+    try w.writeAll("{\"model\":");
+    try writeJsonString(w, model);
+    try w.writeAll(",\"messages\":[{\"role\":\"system\",\"content\":");
+    try writeJsonString(w, ai_system_prompt);
+    try w.writeAll("},{\"role\":\"user\",\"content\":");
+    try writeJsonString(w, pw.buffered());
+    try w.writeAll("}]}");
+}
+
+test formatAnalyzeBody {
+    // Escapes model, policy description, target, rule reason, and session history cleanly.
+    var s = Session{ .live = true, .id = 1 };
+    const pol = "web";
+    @memcpy(s.policy_buf[0..pol.len], pol);
+    s.policy_len = pol.len;
+    const desc = "serves \"static\" files; no outbound shell";
+    @memcpy(s.describe_buf[0..desc.len], desc);
+    s.describe_len = desc.len;
+    const argv = "[\"/usr/bin/node\",\"app.js\"]";
+    @memcpy(s.argv_buf[0..argv.len], argv);
+    s.argv_len = argv.len;
+    s.appendHistory("[1] cont openat /srv/index.html");
+
+    var h = Halt{
+        .live = true,
+        .session = 1,
+        .notif_id = 2,
+        .pid = 42,
+        .nr = 203,
+        .syscall = "connect",
+        .reason = "unexpected outbound connect",
+    };
+    const tgt = "1.2.3.4:443";
+    @memcpy(h.path_buf[0..tgt.len], tgt);
+    h.path_len = tgt.len;
+    h.path_known = true;
+
+    var buf: [16384]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try formatAnalyzeBody(&w, "gpt-test", &h, &s);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("gpt-test", obj.get("model").?.string);
+    const prompt = obj.get("messages").?.array.items[1].object.get("content").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, prompt, desc) != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "1.2.3.4:443") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "unexpected outbound connect") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "[1] cont openat /srv/index.html") != null);
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return if (val == .string) val.string else null;
+}
+
+fn extractErrorText(root: std.json.ObjectMap) ?[]const u8 {
+    const err_val = root.get("error") orelse return null;
+    return switch (err_val) {
+        .string => |s| s,
+        .object => |eo| jsonStringField(eo, "message"),
+        else => null,
+    };
+}
+
+fn parseAiReply(
+    gpa: std.mem.Allocator,
+    status: std.http.Status,
+    body: []const u8,
+    out: []u8,
+) []const u8 {
+    const code = @intFromEnum(status);
+    const is_ok = code >= 200 and code < 300;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch {
+        const snippet = std.mem.trim(u8, body, " \r\n\t");
+        if (snippet.len != 0) {
+            return std.fmt.bufPrint(out, "AI endpoint HTTP {d}: {s}", .{
+                code, truncateUtf8(snippet, @min(snippet.len, 180)),
+            }) catch "AI endpoint returned non-JSON error";
+        }
+        return std.fmt.bufPrint(out, "AI endpoint returned HTTP {d}", .{code}) catch "AI endpoint error";
+    };
+    defer parsed.deinit();
+
+    const root: std.json.ObjectMap = switch (parsed.value) {
+        .object => |o| o,
+        .array => |a| if (a.items.len > 0 and a.items[0] == .object)
+            a.items[0].object
+        else
+            return std.fmt.bufPrint(out, "unexpected AI response (HTTP {d})", .{code}) catch "unexpected AI response",
+        else => return std.fmt.bufPrint(out, "unexpected AI response (HTTP {d})", .{code}) catch "unexpected AI response",
+    };
+
+    if (extractErrorText(root)) |emsg| {
+        return std.fmt.bufPrint(out, "AI error (HTTP {d}): {s}", .{
+            code, truncateUtf8(std.mem.trim(u8, emsg, " \r\n\t"), out.len -| 32),
+        }) catch "AI endpoint returned an error";
+    }
+
+    if (!is_ok) {
+        return std.fmt.bufPrint(out, "AI endpoint returned HTTP {d}", .{code}) catch "AI endpoint error";
+    }
+
+    if (root.get("choices")) |choices| {
+        if (choices == .array and choices.array.items.len > 0 and choices.array.items[0] == .object) {
+            const c0 = choices.array.items[0].object;
+            if (c0.get("message")) |msg| {
+                if (msg == .object) {
+                    if (jsonStringField(msg.object, "content")) |content| return copyTruncated(out, content);
+                    if (jsonStringField(msg.object, "refusal")) |refusal| return copyTruncated(out, refusal);
+                }
+            }
+            if (jsonStringField(c0, "text")) |text| return copyTruncated(out, text);
+        }
+    }
+    return "AI response missing choices[0].message.content";
+}
+
+test parseAiReply {
+    // Extracts OpenAI content and reports JSON/HTTP errors without leaking to caller.
+    var out: [512]u8 = undefined;
+    const ok_body =
+        "{\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"  Deny: unauthorized curl socket.  \"}}]}";
+    try std.testing.expectEqualStrings(
+        "Deny: unauthorized curl socket.",
+        parseAiReply(std.testing.allocator, .ok, ok_body, &out),
+    );
+
+    const err_body = "{\"error\":{\"message\":\"invalid api key\",\"type\":\"auth_error\"}}";
+    try std.testing.expectEqualStrings(
+        "AI error (HTTP 401): invalid api key",
+        parseAiReply(std.testing.allocator, .unauthorized, err_body, &out),
+    );
+
+    const arr_err = "[{\"error\":{\"code\":503,\"message\":\"model overloaded\"}}]";
+    try std.testing.expectEqualStrings(
+        "AI error (HTTP 503): model overloaded",
+        parseAiReply(std.testing.allocator, .service_unavailable, arr_err, &out),
+    );
+}
+
+fn fetchAiAdvice(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    endpoint: []const u8,
+    model: []const u8,
+    api_key: ?[]const u8,
+    halt: *const Halt,
+    sess: ?*const Session,
+    out: []u8,
+) []const u8 {
+    const req_buf = gpa.alloc(u8, 16384) catch return "out of memory building AI request";
+    defer gpa.free(req_buf);
+    var req_writer = std.Io.Writer.fixed(req_buf);
+    formatAnalyzeBody(&req_writer, model, halt, sess) catch
+        return "failed to serialize AI request body";
+
+    const auth_hdr: ?[]u8 = if (api_key) |key|
+        (std.fmt.allocPrint(gpa, "Bearer {s}", .{key}) catch return "out of memory allocating auth header")
+    else
+        null;
+    defer if (auth_hdr) |h| gpa.free(h);
+
+    const resp_buf = gpa.alloc(u8, 32 * 1024) catch return "out of memory for AI response";
+    defer gpa.free(resp_buf);
+    var resp_writer = std.Io.Writer.fixed(resp_buf);
+
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    const result = client.fetch(.{
+        .location = .{ .url = endpoint },
+        .method = .POST,
+        .payload = req_writer.buffered(),
+        .keep_alive = false,
+        .headers = .{
+            .accept_encoding = .omit,
+            .content_type = .{ .override = "application/json" },
+            .authorization = if (auth_hdr) |h| .{ .override = h } else .default,
+        },
+        .response_writer = &resp_writer,
+    }) catch |err| {
+        const partial = std.mem.trim(u8, resp_writer.buffered(), " \r\n\t");
+        if (partial.len != 0) {
+            return std.fmt.bufPrint(out, "AI request failed ({s}): {s}", .{
+                @errorName(err), truncateUtf8(partial, 160),
+            }) catch "AI request failed";
+        }
+        return std.fmt.bufPrint(out, "AI request failed ({s})", .{@errorName(err)}) catch "AI request failed";
+    };
+
+    return parseAiReply(gpa, result.status, resp_writer.buffered(), out);
+}
+
+test fetchAiAdvice {
+    // Sends POST JSON + Bearer auth over HTTP and parses choices[0].message.content.
+    const io = std.testing.io;
+    const bind_addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    var server = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const State = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        raw_buf: [16384]u8 = undefined,
+        raw_len: usize = 0,
+
+        fn serveOne(st: *@This()) void {
+            const stream = st.srv.accept(st.io) catch return;
+            defer stream.close(st.io);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = stream.reader(st.io, &rbuf);
+            var sw = stream.writer(st.io, &wbuf);
+
+            var content_len: usize = 0;
+            while (sr.interface.takeDelimiter('\n') catch null) |line| {
+                const tr = std.mem.trimEnd(u8, line, "\r");
+                const add = tr.len + 1;
+                if (st.raw_len + add <= st.raw_buf.len) {
+                    @memcpy(st.raw_buf[st.raw_len..][0..tr.len], tr);
+                    st.raw_buf[st.raw_len + tr.len] = '\n';
+                    st.raw_len += add;
+                }
+                if (tr.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(tr, "content-length:")) {
+                    const v = std.mem.trim(u8, tr["content-length:".len..], " \t");
+                    content_len = std.fmt.parseInt(usize, v, 10) catch 0;
+                }
+            }
+            var got: usize = 0;
+            while (got < content_len) {
+                const b = sr.interface.takeByte() catch break;
+                if (st.raw_len < st.raw_buf.len) {
+                    st.raw_buf[st.raw_len] = b;
+                    st.raw_len += 1;
+                }
+                got += 1;
+            }
+            const resp_json = "{\"choices\":[{\"message\":{\"content\":\"Deny: unexpected outbound connect.\"}}]}";
+            sw.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ resp_json.len, resp_json },
+            ) catch return;
+            sw.interface.flush() catch return;
+        }
+    };
+
+    var st = State{ .srv = &server, .io = io };
+    const t = try std.Thread.spawn(.{}, State.serveOne, .{&st});
+
+    var url_buf: [64]u8 = undefined;
+    const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/chat/completions", .{port}) catch unreachable;
+
+    var s = Session{ .live = true, .id = 1 };
+    const pol = "web";
+    @memcpy(s.policy_buf[0..pol.len], pol);
+    s.policy_len = pol.len;
+    const desc = "read-only web server";
+    @memcpy(s.describe_buf[0..desc.len], desc);
+    s.describe_len = desc.len;
+    s.appendHistory("[1] cont openat /etc/ld.so.cache");
+
+    const h = Halt{
+        .live = true,
+        .session = 1,
+        .notif_id = 2,
+        .pid = 99,
+        .nr = 203,
+        .syscall = "connect",
+        .reason = "no network expected",
+    };
+    var out: [512]u8 = undefined;
+    const advice = fetchAiAdvice(std.testing.allocator, io, url, "gpt-mock", "sk-test-123", &h, &s, &out);
+    t.join();
+
+    try std.testing.expectEqualStrings("Deny: unexpected outbound connect.", advice);
+    const req_text = st.raw_buf[0..st.raw_len];
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(req_text, "authorization: Bearer sk-test-123") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_text, "gpt-mock") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_text, "read-only web server") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_text, "[1] cont openat /etc/ld.so.cache") != null);
+}
+
+const AnalyzeJob = struct {
+    d: *Daemon,
+    endpoint: []const u8,
+    model: []const u8,
+    api_key: ?[]const u8,
+    halt: Halt,
+    session: Session,
+    has_session: bool,
+};
+
+fn analyzeThread(job: *AnalyzeJob) void {
+    const d = job.d;
+    defer d.gpa.destroy(job);
+
+    std.debug.print("[ai] querying {s} (session {d}, notif {d})\n", .{
+        job.model, job.halt.session, job.halt.notif_id,
+    });
+    var out: [1200]u8 = undefined;
+    const text = fetchAiAdvice(
+        d.gpa,
+        d.ai_io orelse d.io,
+        job.endpoint,
+        job.model,
+        job.api_key,
+        &job.halt,
+        if (job.has_session) &job.session else null,
+        &out,
+    );
+    std.debug.print("[ai] advice (session {d}, notif {d}): {s}\n", .{
+        job.halt.session, job.halt.notif_id, text,
+    });
+    publishAdvice(d, &job.halt, text);
+}
+
 fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
     const path = pathOf(req.path);
 
@@ -2513,11 +2985,41 @@ fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
         const snap = d.snapshot(parsed.value.session, parsed.value.notif_id) orelse
             return replyJson(res, .not_found, "{\"requested\":false}");
 
-        // Outbound AI request is not wired yet; return an advice event noting
-        // that nothing was sent so the call stays frozen for human decision.
-        var e = snap.event("advice");
-        e.ai_reason = "no AI endpoint configured (WARDEN_AI_ENDPOINT); nothing was sent";
-        d.emitEvent(e);
+        const endpoint = d.ai_endpoint orelse {
+            publishAdvice(d, &snap, "no AI endpoint configured (WARDEN_AI_ENDPOINT); nothing was sent");
+            return replyJson(res, .ok, "{\"requested\":true}");
+        };
+        const model = d.ai_model orelse {
+            publishAdvice(d, &snap, "no AI model configured (WARDEN_AI_MODEL); nothing was sent");
+            return replyJson(res, .ok, "{\"requested\":true}");
+        };
+
+        const job = d.gpa.create(AnalyzeJob) catch {
+            publishAdvice(d, &snap, "out of memory queuing AI request");
+            return replyJson(res, .ok, "{\"requested\":true}");
+        };
+        const sess_opt = d.sessionSnapshot(snap.session);
+        job.* = .{
+            .d = d,
+            .endpoint = endpoint,
+            .model = model,
+            .api_key = d.ai_key,
+            .halt = snap,
+            .session = sess_opt orelse .{},
+            .has_session = sess_opt != null,
+        };
+        const t = std.Thread.spawn(.{}, analyzeThread, .{job}) catch |err| {
+            d.gpa.destroy(job);
+            var msg_buf: [128]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &msg_buf,
+                "failed to start AI request thread ({s})",
+                .{@errorName(err)},
+            ) catch "failed to start AI request thread";
+            publishAdvice(d, &snap, msg);
+            return replyJson(res, .ok, "{\"requested\":true}");
+        };
+        t.detach();
 
         return replyJson(res, .ok, "{\"requested\":true}");
     }
@@ -3744,11 +4246,19 @@ fn newDaemon(init: std.process.Init) Daemon {
         }
     } else std.debug.print("[store] no HOME; policies will not persist\n", .{});
 
+    d.ai_endpoint = envNonEmpty(init.minimal.environ, "WARDEN_AI_ENDPOINT");
+    d.ai_model = envNonEmpty(init.minimal.environ, "WARDEN_AI_MODEL");
+    d.ai_key = envNonEmpty(init.minimal.environ, "WARDEN_AI_KEY");
+
     return d;
 }
 
 fn startDaemon(init: std.process.Init) !void {
+    var ai_io: std.Io.Threaded = .init(init.gpa, .{ .async_limit = .limited(8) });
+    defer ai_io.deinit();
+
     var daemon = newDaemon(init);
+    daemon.ai_io = ai_io.io();
     daemon.store.loadAll();
 
     var pbuf: [max_cwd]u8 = undefined;
@@ -3917,7 +4427,11 @@ fn runProbe(init: std.process.Init) !void {
 
     const prog = try probeProgram(init.gpa, "supervisor");
 
+    var ai_io: std.Io.Threaded = .init(init.gpa, .{ .async_limit = .limited(8) });
+    defer ai_io.deinit();
+
     var daemon = newDaemon(init);
+    daemon.ai_io = ai_io.io();
     daemon.store.loadAll();
     const session = daemon.nextSession();
     daemon.openSession(session, 0, "probe", prog.describe, "/tmp", "[\"warden probe\"]");
