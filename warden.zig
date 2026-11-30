@@ -1302,7 +1302,7 @@ test decide {
 // are serialised once, on the supervisor thread, so a slow reader cannot hold
 // up a frozen syscall.
 
-const max_event = 1024;
+const max_event = 2048;
 const feed_capacity = 512;
 
 /// Spinlock used on bounded in-memory ring/table copies (`std.Thread.Mutex`
@@ -1487,6 +1487,8 @@ const Halt = struct {
 const max_sessions = 32;
 const max_cwd = 256;
 const max_argv_json = 512;
+const max_describe = 512;
+const max_history_bytes = 4096;
 
 /// A governed run. The stream names a session on every event and nothing else,
 /// so this is where what a session actually is lives: which policy governs it,
@@ -1502,17 +1504,64 @@ const Session = struct {
     exit_code: i32 = 0,
     policy_buf: [max_policy_name]u8 = @splat(0),
     policy_len: usize = 0,
+    describe_buf: [max_describe]u8 = @splat(0),
+    describe_len: usize = 0,
     cwd_buf: [max_cwd]u8 = @splat(0),
     cwd_len: usize = 0,
     /// argv as a JSON array, rendered once at attach so the endpoint can hand
     /// it straight back without re-escaping.
     argv_buf: [max_argv_json]u8 = @splat(0),
     argv_len: usize = 0,
+    /// Rolling newline-delimited summary of watched calls for /analyze context.
+    history_buf: [max_history_bytes]u8 = @splat(0),
+    history_len: usize = 0,
 
     fn policy(x: *const Session) []const u8 {
         return x.policy_buf[0..x.policy_len];
     }
+
+    fn describe(x: *const Session) []const u8 {
+        return x.describe_buf[0..x.describe_len];
+    }
+
+    fn history(x: *const Session) []const u8 {
+        return x.history_buf[0..x.history_len];
+    }
+
+    /// Appends one newline-terminated call summary, dropping the oldest whole
+    /// lines when full so the most recent session context stays intact.
+    fn appendHistory(x: *Session, line: []const u8) void {
+        const capped = @min(line.len, max_history_bytes - 1);
+        const need = capped + 1;
+        while (x.history_len + need > max_history_bytes) {
+            if (std.mem.indexOfScalar(u8, x.history_buf[0..x.history_len], '\n')) |nl| {
+                const drop = nl + 1;
+                const keep = x.history_len - drop;
+                std.mem.copyForwards(u8, x.history_buf[0..keep], x.history_buf[drop..x.history_len]);
+                x.history_len = keep;
+            } else {
+                x.history_len = 0;
+            }
+        }
+        @memcpy(x.history_buf[x.history_len..][0..capped], line[0..capped]);
+        x.history_buf[x.history_len + capped] = '\n';
+        x.history_len += need;
+    }
 };
+
+test Session {
+    // Drops oldest complete lines once the rolling history buffer fills.
+    var s = Session{};
+    var i: usize = 0;
+    while (i < 160) : (i += 1) {
+        var line: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&line, "[{d}] cont openat /usr/lib/item_{d}.so", .{ i, i }) catch unreachable;
+        s.appendHistory(text);
+    }
+    try std.testing.expect(s.history_len <= max_history_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, s.history(), "[159] cont openat") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.history(), "[0] cont openat") == null);
+}
 
 const Daemon = struct {
     io: std.Io,
@@ -1531,7 +1580,15 @@ const Daemon = struct {
 
     /// Record a run. The oldest ended session is evicted when the table is
     /// full: a live one is never dropped, since something still refers to it.
-    fn openSession(d: *Daemon, id: u64, root_pid: u32, policy: []const u8, hello: Hello, argv_json: []const u8) void {
+    fn openSession(
+        d: *Daemon,
+        id: u64,
+        root_pid: u32,
+        policy: []const u8,
+        describe: []const u8,
+        cwd: []const u8,
+        argv_json: []const u8,
+    ) void {
         d.session_lock.lock();
         defer d.session_lock.unlock();
 
@@ -1553,10 +1610,38 @@ const Daemon = struct {
         x.* = .{ .live = true, .id = id, .root_pid = root_pid, .started_ms = nowMs(d.io) };
         x.policy_len = @min(policy.len, max_policy_name);
         @memcpy(x.policy_buf[0..x.policy_len], policy[0..x.policy_len]);
-        x.cwd_len = @min(hello.cwd.len, max_cwd);
-        @memcpy(x.cwd_buf[0..x.cwd_len], hello.cwd[0..x.cwd_len]);
+        x.describe_len = @min(describe.len, max_describe);
+        @memcpy(x.describe_buf[0..x.describe_len], describe[0..x.describe_len]);
+        x.cwd_len = @min(cwd.len, max_cwd);
+        @memcpy(x.cwd_buf[0..x.cwd_len], cwd[0..x.cwd_len]);
         x.argv_len = @min(argv_json.len, max_argv_json);
         @memcpy(x.argv_buf[0..x.argv_len], argv_json[0..x.argv_len]);
+    }
+
+    /// Publishes an event on the live SSE feed and appends a compact line to
+    /// the owning session's rolling history.
+    fn emitEvent(d: *Daemon, e: EventInput) void {
+        var ebuf: [max_event]u8 = undefined;
+        d.feed.publish(formatEvent(d.io, &ebuf, e));
+
+        var lbuf: [320]u8 = undefined;
+        var lw = std.Io.Writer.fixed(&lbuf);
+        lw.print("[{d}] {s} {s}", .{ e.notif_id, e.verdict, e.syscall }) catch return;
+        if (e.path) |p| {
+            lw.print(" {s}", .{p}) catch {};
+        } else if (e.path_unread) {
+            lw.writeAll(" <unreadable>") catch {};
+        }
+        if (e.human_reason) |r| lw.print(" (operator: {s})", .{r}) catch {};
+        const line = lw.buffered();
+
+        d.session_lock.lock();
+        defer d.session_lock.unlock();
+        for (&d.session_table) |*x| {
+            if (!x.live or x.id != e.session) continue;
+            x.appendHistory(line);
+            return;
+        }
     }
 
     fn closeSession(d: *Daemon, id: u64, exit_code: ?i32) void {
@@ -2432,8 +2517,7 @@ fn httpHandler(d: *Daemon, req: *htz.Request, res: *htz.Response) !void {
         // that nothing was sent so the call stays frozen for human decision.
         var e = snap.event("advice");
         e.ai_reason = "no AI endpoint configured (WARDEN_AI_ENDPOINT); nothing was sent";
-        var ebuf: [max_event]u8 = undefined;
-        d.feed.publish(formatEvent(d.io, &ebuf, e));
+        d.emitEvent(e);
 
         return replyJson(res, .ok, "{\"requested\":true}");
     }
@@ -2922,7 +3006,6 @@ fn recvFd(sock: i32) i32 {
 /// thread may reply on this listener, so a decision recorded on an HTTP thread
 /// is applied here, on the next turn of the poll loop.
 fn sendVerdicts(d: *Daemon, session: u64, nfd: i32) void {
-    var ebuf: [max_event]u8 = undefined;
     while (true) {
         var snap: Halt = undefined;
         var found = false;
@@ -2951,7 +3034,7 @@ fn sendVerdicts(d: *Daemon, session: u64, nfd: i32) void {
 
         var e = snap.event(if (snap.allow) "allow" else "deny");
         e.human_reason = snap.note();
-        d.feed.publish(formatEvent(d.io, &ebuf, e));
+        d.emitEvent(e);
     }
 }
 
@@ -2970,8 +3053,7 @@ fn replyNow(d: *Daemon, nfd: i32, kernel_id: u64, e: EventInput, allow: bool) vo
     if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
         std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
 
-    var ebuf: [max_event]u8 = undefined;
-    d.feed.publish(formatEvent(d.io, &ebuf, e));
+    d.emitEvent(e);
 }
 
 // The notify loop. Policy decides continue or halt; a halt is recorded and
@@ -3110,8 +3192,7 @@ fn supervise(
 
         var frozen = base;
         frozen.verdict = "halt";
-        var ebuf: [max_event]u8 = undefined;
-        d.feed.publish(formatEvent(d.io, &ebuf, frozen));
+        d.emitEvent(frozen);
     }
 }
 
@@ -3510,7 +3591,7 @@ fn attach(d: *Daemon, conn: i32) void {
         std.process.exit(127);
     }
 
-    d.openSession(session, @intCast(child), hello.policy, hello, aw.buffered());
+    d.openSession(session, @intCast(child), hello.policy, prog.describe, hello.cwd, aw.buffered());
 
     _ = linux.close(sv[1]);
     const nfd = recvFd(sv[0]);
@@ -3764,6 +3845,7 @@ fn runProbe(init: std.process.Init) !void {
     var daemon = newDaemon(init);
     daemon.store.loadAll();
     const session = daemon.nextSession();
+    daemon.openSession(session, 0, "probe", prog.describe, "/tmp", "[\"warden probe\"]");
 
     // The notify loop runs on its own OS thread: it blocks in ppoll and in
     // ioctl against a frozen process, and must not share a scheduler with the
