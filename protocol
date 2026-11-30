@@ -331,10 +331,10 @@ has to address the document as POSTed.
 
 Assumptions
 
-- Sessions come from the stream alone. With no session_started, a session
-  exists because an event named it, and the first event to mention an id opens
-  the tab. argv, cwd and exit status have no carrier until Attachment lands, so
-  a session is labelled by its number.
+- Sessions come from the stream alone, enriched by GET /sessions. With no
+  session_started event, a session exists because an event named it, and the
+  first event to mention an id opens the tab; argv, cwd, policy, root_pid, and
+  exit status are fetched from GET /sessions.
 
 - Reconnect reconciles against GET /pending, not against the replay. The replay
   is idempotent as described, but it has no end marker, so there is no moment
@@ -396,6 +396,17 @@ Was Open; the daemon now implements each of these, so the UI can stop guessing.
   arg1, and so on) purely for display. It decides nothing: a slot that cannot
   be read this way does not set path_unread, because no rule needed it.
 
+- The AI endpoint. POST /analyze spawns a detached worker over Zig's native TLS
+  client (std.http.Client) carrying the halted call, policy describe, rule
+  reason, cwd/argv, and the session's rolling 4 KB history when
+  WARDEN_AI_ENDPOINT and WARDEN_AI_MODEL are set (with optional WARDEN_AI_KEY).
+  Unconfigured endpoints or upstream errors emit an explanatory advice event
+  and leave the halt frozen for the human.
+
+- Shell $PATH sweep deduplication. Once an operator denies an execve, subsequent
+  execve probes from the same (pid, basename) reply -EPERM directly without
+  claiming a halt slot or emitting duplicate deny events.
+
 Decided, not built
 
 - Resolved history has no endpoint, and will not get one before the session log
@@ -403,12 +414,7 @@ Decided, not built
   nothing older survives a restart, so holding resolved rows in memory for the
   life of the page is right, and is the plan rather than a stopgap.
 
-- The AI endpoint. POST /analyze is real: it validates the call, leaves it
-  frozen, and emits an advice event. Nothing is sent anywhere, and ai_reason
-  says so rather than inventing advice. The outbound request is the only part
-  missing, and the event shape will not change when it lands.
-
-- cgroup v2 scoping. readme describes it; nothing does it yet.
+- cgroup v2 scoping. Deferred to v1.0; not implemented yet.
 
 Routing: only the policy API sits under /api. The stream, /pending, /decision,
 /analyze and /health are at the root, so a dev proxy forwards each by name

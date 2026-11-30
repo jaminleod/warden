@@ -7,11 +7,11 @@ https://jaminleod.com/warden
 --
 Overview
 
-Warden is a syscall-level supervisor for untrusted processes. It runs a target
-inside a cgroup and surfaces the calls that matter (what it runs, what it opens,
-where it connects) through seccomp user notification. Watched calls freeze
-mid-syscall and defer to a human; everything else passes in-kernel. An AI can
-advise on a halted call, in context, but holds no authority over the decision.
+Warden is a syscall-level supervisor for untrusted processes. It surfaces the
+calls that matter (what a target runs, what it opens, where it connects) through
+seccomp user notification. Watched calls freeze mid-syscall and defer to a
+human; everything else passes in-kernel. An AI can advise on a halted call, in
+context, but holds no authority over the decision.
 
 Warden enforces at the syscall boundary, the one interface a process cannot
 avoid. It does not trust the target to route through it, unlike a proxy, which
@@ -43,15 +43,38 @@ Releases can be found here: https://ziglang.org/download/
 
 Then run:
 
-    zig build-exe warden.zig -O ReleaseSafe
+    zig build
 
-Find out about Zig build modes (-O) here: https://zig.guide/build-system/build-modes/
+This builds both the embedded Svelte frontend and ./zig-out/bin/warden.
+
+--
+Example
+
+examples/ contains a small demo showing a simulated package install script
+(examples/postinstall.sh) governed by examples/postinstall-policy.json.
+
+    1. Start the daemon (optionally with WARDEN_AI_* exported; see AI endpoint):
+
+        ./zig-out/bin/warden start
+
+    2. Open http://127.0.0.1:7878, load examples/postinstall-policy.json in
+       Policies (updating the project directory rule path if checked out
+       elsewhere), and save it.
+
+    3. Run the demo under that policy:
+
+        ./zig-out/bin/warden run postinstall ./examples/postinstall.sh
+
+If you want an AI to draft a policy for your own target, pass
+examples/policy-prompt plus a description of the program to any model, then
+paste the resulting JSON into the Policies editor to compile-check and review it
+before running.
 
 --
 Watchlist Model
 
-off watchlist = pass in-kernel, never seen
-on watchlist  = notify: freeze the call and decide
+    off watchlist = pass in-kernel, never seen
+    on watchlist  = notify: freeze the call and decide
 
 A watched call resolves by policy: continue, or halt. A halt freezes the process
 and defers to the user who allows or denies; a denial injects an error, no
@@ -112,9 +135,9 @@ Later for large analyzing a running window or summary would help.
 --
 Architecture
 
-- Supervisor (daemon): cgroup setup and the seccomp user-notification handler.
-  Evaluates policy against watched calls, surfaces halts with prior session
-  context, records the session log, replies continue/deny to the notify fd.
+- Supervisor (daemon): seccomp user-notification handler. Evaluates policy
+  against watched calls, surfaces halts with session context, maintains
+  per-session history, and replies continue/deny to the notify fd.
 
 - Transport: Events stream to the UI over SSE (chunked, buffered) via htz.zig.
   Every frame carries session_id; one stream, demuxed into per-session tabs.
@@ -122,13 +145,12 @@ Architecture
   event schema are in 'protocol'.
 
 - UI: Single-page frontend in svelte embedded directly into the binary. Live
-  filterable feed of watched calls, per-session tabs, a halt modal with
-  allow/deny/analyze showing the session's prior calls, and (possibly) a session
-  debrief. Talks to the AI ONLY through the supervisor.
+  filterable feed of watched calls, per-session tabs, and a halt modal with
+  allow/deny/analyze. Talks to the AI ONLY through the supervisor.
 
 - AI: One outbound request per halt, only when the operator selects Analyze
-  (never automatic). OpenAI chat-completions shape, to a configurable endpoint.
-  Short timeout, fails open to the human.
+  (never automatic). OpenAI chat-completions shape over native TLS to a
+  configurable endpoint; fails open to the human.
 
 --
 Policy
@@ -156,11 +178,12 @@ A watchlist entry is a syscall, plus an optional mode, reason, and rules:
 
 A predicate reads one register slot and tests it:
     arg   — argument index 0-5, exactly as the kernel passes it (data.args[n]).
-    kind  — how to read the raw u64 slot: scalar | flags | path | fd.
+    kind  — how to read the raw u64 slot: scalar | flags | path | fd | addr.
     op    — the test, grouped by kind:
                 scalar/fd : eq | ne | lt | le | gt | ge | in
                 flags     : has_all | has_any | has_none
                 path      : eq | prefix | glob | under | not_under
+                addr      : in_subnet | not_in_subnet | eq | prefix | glob | under | not_under
     value — the operand: an int, a list of flag names, or a string, per kind.
 
 Read a predicate like a sentence:
@@ -203,9 +226,11 @@ continues and any other exec halts; every connect halts, since the program shoul
 make none. A capability can span a syscall family, so watch the family, not one
 name: execve without execveat leaves a gap.
 
-Policies are authored externally: append this spec to any capable model and
-describe the program, or write it yourself :) Warden just defines the format.
-Policies are stored in the daemon, addressed by name (see Attachment Model).
+Policies are authored externally: pass examples/policy-prompt (or this spec)
+to any model alongside a description of the target program, then paste the
+output into the UI to compile-check and review it, or write it yourself :)
+Warden just defines the format. Policies are stored in the daemon under
+~/.warden/policies, addressed by name (see Attachment model).
 
 --
 Validation
@@ -306,29 +331,29 @@ escape; closing them on exec is required, not optional.
 --
 Storage
 
-Sessions are appended as JSONL to ~/.warden/sessions/. The file
-is the source of truth for paged history (GET /events?after=<offset>&limit=N).
-
-A central store to Postgres could be interesting, out of scope for time limit.
+Live events stay in a 512-slot in-memory ring (resumable via
+GET /events?after=<n>), and each session keeps a rolling 4 KB call history for
+/analyze context. Policies persist as JSON under ~/.warden/policies. Persistent
+session logs under ~/.warden/sessions/ are planned for v1.0.
 
 --
 AI endpoint
 
-Endpoint, model, and key come from the environment:
+Endpoint, model, and optional key come from the environment:
 
-    WARDEN_AI_ENDPOINT  OpenAI compatible URL
+    WARDEN_AI_ENDPOINT  OpenAI-compatible chat-completions URL
     WARDEN_AI_MODEL     Model ID
-    WARDEN_AI_KEY       Secret
+    WARDEN_AI_KEY       Bearer secret (optional for unauthenticated local endpoints)
 
-Any compatible endpoint works. For the hackathon we used Amazon Bedrock. AI
-requests are sent through warden, so the UI is never passed the key.
+Any compatible endpoint works (OpenAI, Bedrock gateways, Google Gemini,
+OpenRouter, Ollama). AI requests are sent through warden, so the UI is never
+passed the key.
 
 --
 Requirements
 
 Linux with seccomp user-notification (CONFIG_SECCOMP, kernel >= 5.5 for the
-CONTINUE flag). Per-target isolation uses cgroup v2 (unified hierarchy at
-/sys/fs/cgroup), v1 split controllers don't work.
+CONTINUE flag).
 
 --
 Further reading
@@ -354,7 +379,7 @@ classic BPF
     Classic BPF (cBPF): the instruction format and the load/jump/return structure
     used to hand-write the watchlist filter.
 
-fd passing and isolation
+fd passing
 
   https://man7.org/linux/man-pages/man3/cmsg.3.html
     The CMSG macros and SCM_RIGHTS, for passing the notify fd and stdio between
@@ -362,6 +387,3 @@ fd passing and isolation
 
   https://man7.org/linux/man-pages/man7/unix.7.html
     Unix-domain sockets and ancillary data, the transport for that handoff.
-
-  https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
-    cgroup v2, the unified hierarchy used to scope a target and its descendants.
