@@ -3002,10 +3002,88 @@ fn recvFd(sock: i32) i32 {
     return fd;
 }
 
+fn pathBasename(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    const sep = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return trimmed;
+    return trimmed[sep + 1 ..];
+}
+
+/// Remembers recent operator-denied `execve` `(pid, basename)` pairs per
+/// session so a shell's `$PATH` sweep (`sh` / `dash`) does not prompt again on
+/// every directory after the user already rejected that command.
+const ExecDenyCache = struct {
+    const Slot = struct {
+        pid: u32 = 0,
+        len: usize = 0,
+        buf: [128]u8 = @splat(0),
+    };
+
+    slots: [8]Slot = @splat(.{}),
+    next: usize = 0,
+
+    fn record(c: *ExecDenyCache, pid: u32, path: ?[]const u8) void {
+        const p = path orelse return;
+        const base = pathBasename(p);
+        if (base.len == 0 or base.len > 128) return;
+        for (&c.slots) |*s| {
+            if (s.pid != pid) continue;
+            @memcpy(s.buf[0..base.len], base);
+            s.len = base.len;
+            return;
+        }
+        var slot = &c.slots[c.next % c.slots.len];
+        slot.pid = pid;
+        @memcpy(slot.buf[0..base.len], base);
+        slot.len = base.len;
+        c.next += 1;
+    }
+
+    fn clearPid(c: *ExecDenyCache, pid: u32) void {
+        for (&c.slots) |*s| {
+            if (s.pid == pid) s.pid = 0;
+        }
+    }
+
+    fn matches(c: *const ExecDenyCache, pid: u32, path: ?[]const u8) bool {
+        const p = path orelse return false;
+        const base = pathBasename(p);
+        for (&c.slots) |*s| {
+            if (s.pid == pid and std.mem.eql(u8, s.buf[0..s.len], base)) return true;
+        }
+        return false;
+    }
+};
+
+test ExecDenyCache {
+    // Suppresses repeated $PATH execve retries for the same (pid, basename) once denied.
+    var cache = ExecDenyCache{};
+    cache.record(20531, "/usr/bin/curl");
+    try std.testing.expect(cache.matches(20531, "/sbin/curl"));
+    try std.testing.expect(cache.matches(20531, "/mnt/c/Windows/System32/curl"));
+    try std.testing.expect(!cache.matches(20531, "/usr/bin/wget"));
+    try std.testing.expect(!cache.matches(20532, "/sbin/curl"));
+    cache.clearPid(20531);
+    try std.testing.expect(!cache.matches(20531, "/sbin/curl"));
+}
+
+fn notifySend(nfd: i32, kernel_id: u64, allow: bool) void {
+    var resp = std.mem.zeroes(SECCOMP.notif_resp);
+    // The kernel's id, not the event's: what the UI is shown never reaches an
+    // ioctl, and what an ioctl needs is never shown.
+    resp.id = kernel_id;
+    if (allow) {
+        resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
+    } else {
+        resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
+    }
+    if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
+        std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
+}
+
 /// Answer the kernel for every call whose verdict has arrived. Only this
 /// thread may reply on this listener, so a decision recorded on an HTTP thread
 /// is applied here, on the next turn of the poll loop.
-fn sendVerdicts(d: *Daemon, session: u64, nfd: i32) void {
+fn sendVerdicts(d: *Daemon, session: u64, nfd: i32, exec_denies: *ExecDenyCache) void {
     while (true) {
         var snap: Halt = undefined;
         var found = false;
@@ -3022,15 +3100,14 @@ fn sendVerdicts(d: *Daemon, session: u64, nfd: i32) void {
         }
         if (!found) return;
 
-        var resp = std.mem.zeroes(SECCOMP.notif_resp);
-        resp.id = snap.kernel_id;
-        if (snap.allow) {
-            resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
-        } else {
-            resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
+        notifySend(nfd, snap.kernel_id, snap.allow);
+        if (std.mem.eql(u8, snap.syscall, "execve")) {
+            if (snap.allow) {
+                exec_denies.clearPid(snap.pid);
+            } else {
+                exec_denies.record(snap.pid, snap.path());
+            }
         }
-        if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
-            std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
 
         var e = snap.event(if (snap.allow) "allow" else "deny");
         e.human_reason = snap.note();
@@ -3041,18 +3118,7 @@ fn sendVerdicts(d: *Daemon, session: u64, nfd: i32) void {
 /// Answer one notification without freezing: the call continues, or it is
 /// refused outright because there was nowhere to park it.
 fn replyNow(d: *Daemon, nfd: i32, kernel_id: u64, e: EventInput, allow: bool) void {
-    var resp = std.mem.zeroes(SECCOMP.notif_resp);
-    // The kernel's id, not the event's: what the UI is shown never reaches an
-    // ioctl, and what an ioctl needs is never shown.
-    resp.id = kernel_id;
-    if (allow) {
-        resp.flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE;
-    } else {
-        resp.@"error" = -@as(i32, @intFromEnum(linux.E.PERM));
-    }
-    if (failed(linux.ioctl(nfd, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp))))
-        std.debug.print("[supervisor] NOTIF_SEND failed\n", .{});
-
+    notifySend(nfd, kernel_id, allow);
     d.emitEvent(e);
 }
 
@@ -3085,6 +3151,7 @@ fn supervise(
     // Whether the entrypoint exec — the command the operator named on the
     // command line — has been seen yet. See its use below.
     var launched_root = false;
+    var exec_denies = ExecDenyCache{};
 
     while (true) {
         // Watch the control socket alongside the listener. Not every kernel
@@ -3101,7 +3168,7 @@ fn supervise(
         var tick: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
         if (failed(linux.ppoll(&pfd, 2, &tick, null))) return;
 
-        sendVerdicts(d, session, nfd);
+        sendVerdicts(d, session, nfd, &exec_denies);
 
         // The target is this daemon's own child, so its exit status comes from
         // wait4 rather than from anything on the wire. This is also what ends
@@ -3169,10 +3236,18 @@ fn supervise(
         // call, once per session, skips the policy's own verdict. Anything it
         // execs after this — a child process, or replacing itself again — is
         // judged normally.
+        const is_execve = std.mem.eql(u8, watch.syscall, "execve");
         const is_entrypoint = !launched_root and child != 0 and
-            req.pid == @as(u32, @intCast(child)) and
-            std.mem.eql(u8, watch.syscall, "execve");
+            req.pid == @as(u32, @intCast(child)) and is_execve;
         if (is_entrypoint) launched_root = true;
+
+        if (!is_entrypoint and is_execve) {
+            if (exec_denies.matches(req.pid, view.path())) {
+                notifySend(nfd, req.id, false);
+                continue;
+            }
+            exec_denies.clearPid(req.pid);
+        }
 
         if (is_entrypoint or decide(watch.*, view) == .cont) {
             replyNow(d, nfd, req.id, base, true);
