@@ -4,6 +4,12 @@ NOTE !!!
 This readme is for technical details; for user details, please refer to
 https://jaminleod.com/warden
 
+Warden began as an hackathon project for AWS Community Day Ottawa 2026 (see
+https://jaminleod.com/warden/#aws-community-day-ottawa-2026). The codebase up
+to hackathon-final reflects rapid fixes/cleanup rather than finished release;
+I have regained interest for the project and it may see progress alongside
+other tools I am working on.
+
 --
 Overview
 
@@ -22,8 +28,8 @@ cross the wall Warden watches, cooperating or not.
 --
 Usage
 
-Download your linux binary for your architecture at https://jaminleod.com/warden/download
-and run 'warden' for commands.
+Download your linux binary for your architecture at
+https://jaminleod.com/warden/#download and run 'warden' for commands.
 
     warden start                  the daemon: policies, verdicts, and the UI
                                   at http://127.0.0.1:7878
